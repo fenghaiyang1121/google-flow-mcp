@@ -54,6 +54,7 @@
       'div[role="textbox"][aria-label*="视频"]',
       'div[role="textbox"][aria-label*="video" i]',
       'div[role="textbox"][aria-label="接下来做什么？"]',
+      'div[role="textbox"][aria-label*="描述您的目标"]',
       'div[role="textbox"][contenteditable="true"]',
       'textarea[placeholder]',
       'textarea',
@@ -134,7 +135,7 @@
     const candidates = Array.from(document.querySelectorAll('button, a[role="button"]')).filter(isVisible);
     for (const el of candidates) {
       const txt = (el.innerText || "").replace(/\s+/g, " ").trim();
-      if (/^(create image|生成图片|制作图片)\b/i.test(txt) && txt.length < 120) {
+      if (/^(create image|make an image|生成图片|制作图片|创建图片)(?:\s|$)/i.test(txt) && txt.length < 140) {
         return el;
       }
     }

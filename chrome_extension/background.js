@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.5";
+const EXT_VERSION = "1.1.6";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -1451,18 +1451,18 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
     if (ready && ready.isInCreateImageForm) break;
     if (isHomeUrl) {
       if (ready && ready.hasCreateImageCard && clickedEntryCount === 0) {
-        emitProgress(reqId, `Flow 标签页 #${tabId} 位于首页，自动点击「Create Image」展开生图表单...`);
+        emitProgress(reqId, `Flow 标签页 #${tabId} 位于首页，自动点击「制作图片 / Create Image」展开生图表单...`);
         await sendToContentWithInject(tabId, { type: "step_enter_image_mode" });
         clickedEntryCount = 1;
-        await swSleep(1800);
+        await swSleep(1600);
         continue;
       }
-      if (ready && ready.hasCreateImageCard && clickedEntryCount === 1 && i >= 6) {
-        emitProgress(reqId, `Flow 标签页 #${tabId} 常规点击未展开，改用 CDP 真实点击「Create Image」卡片...`);
+      if (ready && ready.hasCreateImageCard && clickedEntryCount === 1 && i >= 3) {
+        emitProgress(reqId, `Flow 标签页 #${tabId} 常规点击未展开，改用 CDP 真实点击「制作图片 / Create Image」卡片...`);
         await withBriefTabActivation(tabId, async () => {
           const cardRect = await sendToContentWithInject(tabId, {
             type: "step_find_element_rect",
-            textRegex: "Create Image|创建图片",
+            textRegex: "Create Image|Make an image|制作图片|创建图片|生成图片",
           }).catch(() => null);
           if (cardRect && cardRect.found && cardRect.rect) {
             await cdpTrustedClick(tabId, cardRect.rect.cx, cardRect.rect.cy).catch(() => {});

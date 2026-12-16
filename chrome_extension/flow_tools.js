@@ -286,8 +286,23 @@ async function uploadLocalImageViaFlowMediaModal(tabId, reqId, openModalInAppFn,
     }
     await swSleep(3500);
 
-    // 4. 等待「添加媒体 / Add media」变为可点击并点击确认
+    // 4. 等待「添加媒体 / Add media」变为可点击并点击确认；若第 2 轮弹窗仍未关（新图未自动勾选），自动点选首项媒体再确认！
+    const baseName = String(localImagePath || "").split(/[\\/]/).pop() || "";
+    const escBase = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    let clickedMediaItem = false;
     for (let retry = 0; retry < 16; retry++) {
+      if (retry >= 2 && !clickedMediaItem) {
+        const pick = await sendToContentWithInject(tabId, {
+          type: "step_find_element_rect",
+          textRegex: escBase ? `${escBase}|^\\s*未命名\\s*$` : "^\\s*未命名\\s*$",
+          selector: 'button, [role="button"], [role="option"]',
+        }).catch(() => null);
+        if (pick && pick.found && pick.rect) {
+          await cdpTrustedClick(tabId, pick.rect.cx, pick.rect.cy).catch(() => {});
+          clickedMediaItem = true;
+          await swSleep(800);
+        }
+      }
       const addBtn = await sendToContentWithInject(tabId, {
         type: "step_find_element_rect",
         textRegex: "^\\s*(添加媒体|Add media|Add)\\s*$",
