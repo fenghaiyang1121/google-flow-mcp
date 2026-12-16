@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.6";
+const EXT_VERSION = "1.1.7";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -464,6 +464,56 @@ async function createFreshFlowTab(targetUrl = FLOW_HOME_URL) {
 let activationQueueTail = Promise.resolve();
 let activationPendingCount = 0;
 const savedOrigActiveTabByWindow = new Map();
+const minimizedWindowRestoreDepth = new Map(); // windowId -> nested depth
+
+async function withUnminimizedWindow(tabId, fn) {
+  let windowId = null;
+  let restoredHere = false;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    windowId = tab.windowId;
+    const win = await chrome.windows.get(windowId);
+    if (win && win.state === "minimized") {
+      const prevDepth = minimizedWindowRestoreDepth.get(windowId) || 0;
+      minimizedWindowRestoreDepth.set(windowId, prevDepth + 1);
+      restoredHere = true;
+      if (prevDepth === 0) {
+        // focused: false 仅在后台唤醒 Chrome 合成器，绝不抢用户当前键盘和前台焦点
+        await chrome.windows.update(windowId, { state: "normal", focused: false });
+        await swSleep(350);
+      }
+    } else if (minimizedWindowRestoreDepth.has(windowId)) {
+      minimizedWindowRestoreDepth.set(windowId, (minimizedWindowRestoreDepth.get(windowId) || 0) + 1);
+      restoredHere = true;
+    }
+  } catch (_) {}
+
+  try {
+    return await fn();
+  } finally {
+    if (restoredHere && typeof windowId === "number") {
+      const nextDepth = Math.max(0, (minimizedWindowRestoreDepth.get(windowId) || 1) - 1);
+      if (nextDepth === 0) {
+        minimizedWindowRestoreDepth.delete(windowId);
+        try {
+          await chrome.windows.update(windowId, { state: "minimized" });
+        } catch (_) {}
+      } else {
+        minimizedWindowRestoreDepth.set(windowId, nextDepth);
+      }
+    }
+  }
+}
+
+async function isTabWindowMinimized(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    const win = await chrome.windows.get(tab.windowId);
+    return Boolean(win && win.state === "minimized");
+  } catch (_) {
+    return false;
+  }
+}
 
 async function withBriefTabActivation(tabId, fn) {
   activationPendingCount += 1;
@@ -551,46 +601,8 @@ async function withTempDebugger(tabId, fn) {
 }
 
 async function cdpTrustedClick(tabId, x, y) {
-  return await withTempDebugger(tabId, async (cdp) => {
-    await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
-    await swSleep(60);
-    await cdp("Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x,
-      y,
-      button: "left",
-      buttons: 1,
-      clickCount: 1,
-    });
-    await swSleep(60);
-    await cdp("Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x,
-      y,
-      button: "left",
-      buttons: 0,
-      clickCount: 1,
-    });
-  });
-}
-
-async function cdpTrustedClickAndUploadFile(tabId, x, y, filePath) {
-  return await withTempDebugger(tabId, async (cdp) => {
-    await cdp("Page.enable");
-    await cdp("DOM.enable");
-    await cdp("Page.setInterceptFileChooserDialog", { enabled: true });
-
-    let chooserResolved = false;
-    let backendNodeId = null;
-
-    const onEvent = (source, method, params) => {
-      if (source.tabId === tabId && method === "Page.fileChooserOpened") {
-        chooserResolved = true;
-        backendNodeId = params && params.backendNodeId ? params.backendNodeId : null;
-      }
-    };
-    chrome.debugger.onEvent.addListener(onEvent);
-    try {
+  return await withUnminimizedWindow(tabId, async () => {
+    return await withTempDebugger(tabId, async (cdp) => {
       await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
       await swSleep(60);
       await cdp("Input.dispatchMouseEvent", {
@@ -610,26 +622,127 @@ async function cdpTrustedClickAndUploadFile(tabId, x, y, filePath) {
         buttons: 0,
         clickCount: 1,
       });
+    });
+  });
+}
 
-      const waitEnd = Date.now() + 4000;
-      while (!chooserResolved && Date.now() < waitEnd) {
-        await swSleep(150);
+/**
+ * 零窗口依赖的内核级用户手势提交（Runtime.evaluate + userGesture: true）
+ * 即使 Chrome 窗口处于最小化状态也能瞬间触发提交，无需取消最小化、不卡 5s 合成器超时。
+ */
+async function cdpUserGestureSubmit(tabId) {
+  return await withTempDebugger(tabId, async (cdp) => {
+    await cdp("Runtime.enable").catch(() => {});
+    const expr = `(() => {
+      const isVis = (el) => {
+        if (!el) return false;
+        const st = getComputedStyle(el);
+        if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const isEnabled = (btn) => !btn.disabled && btn.getAttribute("aria-disabled") !== "true" && getComputedStyle(btn).pointerEvents !== "none";
+      const sels = [
+        'button[type="submit"]',
+        'button[aria-label="开始生成"]',
+        'button[aria-label="生成"]',
+        'button[aria-label="Generate"]',
+        'button[aria-label="Create"]',
+        'button[aria-label="Send"]',
+        'button[aria-label="发送"]',
+      ];
+      let btn = null;
+      for (const s of sels) {
+        for (const el of document.querySelectorAll(s)) {
+          if (isVis(el) && isEnabled(el)) { btn = el; break; }
+        }
+        if (btn) break;
       }
+      if (!btn) return { ok: false, reason: "no_submit_btn" };
+      const r = btn.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      btn.focus();
+      const evInit = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy, button: 0 };
+      btn.dispatchEvent(new PointerEvent("pointerdown", { ...evInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      btn.dispatchEvent(new MouseEvent("mousedown", evInit));
+      btn.dispatchEvent(new PointerEvent("pointerup", { ...evInit, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+      btn.dispatchEvent(new MouseEvent("mouseup", evInit));
+      btn.click();
+      const form = btn.closest("form");
+      if (form && typeof form.requestSubmit === "function") {
+        try { form.requestSubmit(btn); } catch (_) {}
+      }
+      return { ok: true, cx: Math.round(cx), cy: Math.round(cy), aria: btn.getAttribute("aria-label") || "" };
+    })()`;
+    const res = await cdp("Runtime.evaluate", {
+      expression: expr,
+      userGesture: true,
+      returnByValue: true,
+      awaitPromise: false,
+    });
+    return (res && res.result && res.result.value) || { ok: false, reason: "eval_empty" };
+  });
+}
 
-      if (chooserResolved && backendNodeId) {
-        await cdp("DOM.setFileInputFiles", {
-          backendNodeId,
-          files: [filePath],
-        });
-        return { ok: true, method: "cdp_file_chooser" };
-      }
-      return { ok: false, error: "file_chooser_not_opened" };
-    } finally {
-      chrome.debugger.onEvent.removeListener(onEvent);
+async function cdpTrustedClickAndUploadFile(tabId, x, y, filePath) {
+  return await withUnminimizedWindow(tabId, async () => {
+    return await withTempDebugger(tabId, async (cdp) => {
+      await cdp("Page.enable");
+      await cdp("DOM.enable");
+      await cdp("Page.setInterceptFileChooserDialog", { enabled: true });
+
+      let chooserResolved = false;
+      let backendNodeId = null;
+
+      const onEvent = (source, method, params) => {
+        if (source.tabId === tabId && method === "Page.fileChooserOpened") {
+          chooserResolved = true;
+          backendNodeId = params && params.backendNodeId ? params.backendNodeId : null;
+        }
+      };
+      chrome.debugger.onEvent.addListener(onEvent);
       try {
-        await cdp("Page.setInterceptFileChooserDialog", { enabled: false });
-      } catch (_) {}
-    }
+        await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
+        await swSleep(60);
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          buttons: 1,
+          clickCount: 1,
+        });
+        await swSleep(60);
+        await cdp("Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          buttons: 0,
+          clickCount: 1,
+        });
+
+        const waitEnd = Date.now() + 4000;
+        while (!chooserResolved && Date.now() < waitEnd) {
+          await swSleep(150);
+        }
+
+        if (chooserResolved && backendNodeId) {
+          await cdp("DOM.setFileInputFiles", {
+            backendNodeId,
+            files: [filePath],
+          });
+          return { ok: true, method: "cdp_file_chooser" };
+        }
+        return { ok: false, error: "file_chooser_not_opened" };
+      } finally {
+        chrome.debugger.onEvent.removeListener(onEvent);
+        try {
+          await cdp("Page.setInterceptFileChooserDialog", { enabled: false });
+        } catch (_) {}
+      }
+    });
   });
 }
 
@@ -1519,21 +1632,23 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
       const upBtnInfo = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(() => null);
       if (upBtnInfo && upBtnInfo.found && ref.localPath) {
         await withBriefTabActivation(tabId, async () => {
-          const freshRect = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(
-            () => upBtnInfo
-          );
-          const r = (freshRect && freshRect.rect) || upBtnInfo.rect;
-          if (r) {
-            try {
-              const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, ref.localPath);
-              if (cdpRes && cdpRes.ok) {
-                mountedMethod = "cdp_file_chooser";
-                await swSleep(1800);
+          await withUnminimizedWindow(tabId, async () => {
+            const freshRect = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(
+              () => upBtnInfo
+            );
+            const r = (freshRect && freshRect.rect) || upBtnInfo.rect;
+            if (r) {
+              try {
+                const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, ref.localPath);
+                if (cdpRes && cdpRes.ok) {
+                  mountedMethod = "cdp_file_chooser";
+                  await swSleep(1800);
+                }
+              } catch (err) {
+                emitProgress(reqId, `CDP 拦截文件上传回退: ${err.message}`);
               }
-            } catch (err) {
-              emitProgress(reqId, `CDP 拦截文件上传回退: ${err.message}`);
             }
-          }
+          });
         });
       }
 
@@ -1624,40 +1739,62 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
   };
 
   let subState = { submitted: false };
-  emitProgress(reqId, `Flow 标签页 #${tabId} 排队执行内核级真实点击提交 (isTrusted=true)...`);
-  await withBriefTabActivation(tabId, async () => {
-    await swSleep(500);
-    const btnRectRes = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
-    if (btnRectRes && btnRectRes.found && btnRectRes.rect) {
-      try {
-        await cdpTrustedClick(tabId, btnRectRes.rect.cx, btnRectRes.rect.cy);
-        emitProgress(
-          reqId,
-          `Flow 标签页 #${tabId} 已发送真实鼠标点击 (${btnRectRes.rect.cx}, ${btnRectRes.rect.cy})，等待响应...`
-        );
-      } catch (err) {
-        emitProgress(reqId, `CDP 真实点击异常，回退 JS 点击: ${err.message}`);
-        await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "nudge_click" });
-      }
-    } else {
-      await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "nudge_click" });
+  const winMinimizedBeforeSubmit = await isTabWindowMinimized(tabId);
+  if (winMinimizedBeforeSubmit) {
+    // 窗口最小化时先走零打扰内核用户手势提交，尽量不恢复窗口直接成功
+    emitProgress(reqId, `Flow 标签页 #${tabId} 检测到 Chrome 窗口最小化，优先尝试零打扰内核手势提交...`);
+    const ugRes = await cdpUserGestureSubmit(tabId).catch(() => null);
+    if (ugRes && ugRes.ok) {
+      subState = await checkSubmitted(3500);
     }
-    subState = await checkSubmitted(3500);
-  });
+  }
 
   if (!subState.submitted && !subState.rateLimited) {
-    subState = await checkSubmitted(5000);
+    emitProgress(reqId, `Flow 标签页 #${tabId} 排队执行内核级真实点击提交 (isTrusted=true)...`);
+    await withBriefTabActivation(tabId, async () => {
+      await withUnminimizedWindow(tabId, async () => {
+        await swSleep(450);
+        const btnRectRes = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
+        if (btnRectRes && btnRectRes.found && btnRectRes.rect) {
+          try {
+            await cdpTrustedClick(tabId, btnRectRes.rect.cx, btnRectRes.rect.cy);
+            emitProgress(
+              reqId,
+              `Flow 标签页 #${tabId} 已发送真实鼠标点击 (${btnRectRes.rect.cx}, ${btnRectRes.rect.cy})，等待响应...`
+            );
+          } catch (err) {
+            emitProgress(reqId, `CDP 真实点击异常，回退内核手势提交: ${err.message}`);
+            await cdpUserGestureSubmit(tabId).catch(() => null);
+          }
+        } else {
+          await cdpUserGestureSubmit(tabId).catch(() => null);
+          await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "nudge_click" }).catch(() => null);
+        }
+        subState = await checkSubmitted(3500);
+      });
+    });
+  }
+
+  if (!subState.submitted && !subState.rateLimited) {
+    subState = await checkSubmitted(4000);
   }
   const isOnFlowHomeNow = /^https:\/\/flow\.google\.com\/?(\?.*)?$/i.test(urlBeforeSubmit);
   if (!subState.submitted && !subState.rateLimited) {
-    // 补点一次：长提示词可能撑高输入框导致首次点偏，滚动后再试一次真实点击
+    // 补点一次：在确保窗口未最小化状态下重算坐标 + 真实鼠标点击 + 内核手势提交 + Enter 键兜底
     await withBriefTabActivation(tabId, async () => {
-      await swSleep(400);
-      const retryRect = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
-      if (retryRect && retryRect.found && retryRect.rect) {
-        await cdpTrustedClick(tabId, retryRect.rect.cx, retryRect.rect.cy).catch(() => {});
-      }
-      subState = await checkSubmitted(4000);
+      await withUnminimizedWindow(tabId, async () => {
+        await swSleep(400);
+        const retryRect = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
+        if (retryRect && retryRect.found && retryRect.rect) {
+          await cdpTrustedClick(tabId, retryRect.rect.cx, retryRect.rect.cy).catch(() => {});
+        }
+        subState = await checkSubmitted(2500);
+        if (!subState.submitted && !subState.rateLimited) {
+          await cdpUserGestureSubmit(tabId).catch(() => null);
+          await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "enter" }).catch(() => null);
+          subState = await checkSubmitted(2500);
+        }
+      });
     });
   }
   // 注意：在首页绝不能仅凭 api_started 误判已提交（首页存在遥测心跳），仅在项目页内允许兜底
@@ -2002,16 +2139,27 @@ async function orchestrateFlowVideoGeneration(tabId, reqId, msg) {
   };
 
   let subState = { submitted: false };
-  await withBriefTabActivation(tabId, async () => {
-    await swSleep(500);
-    const btnRectRes = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
-    if (btnRectRes && btnRectRes.found && btnRectRes.rect) {
-      await cdpTrustedClick(tabId, btnRectRes.rect.cx, btnRectRes.rect.cy).catch(() => {});
-    } else {
-      await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "nudge_click" });
+  if (await isTabWindowMinimized(tabId)) {
+    const ugRes = await cdpUserGestureSubmit(tabId).catch(() => null);
+    if (ugRes && ugRes.ok) {
+      subState = await checkSubmitted(3500);
     }
-    subState = await checkSubmitted(4500);
-  });
+  }
+  if (!subState.submitted && !subState.rateLimited) {
+    await withBriefTabActivation(tabId, async () => {
+      await withUnminimizedWindow(tabId, async () => {
+        await swSleep(450);
+        const btnRectRes = await sendToContentWithInject(tabId, { type: "step_get_submit_button_rect" }).catch(() => null);
+        if (btnRectRes && btnRectRes.found && btnRectRes.rect) {
+          await cdpTrustedClick(tabId, btnRectRes.rect.cx, btnRectRes.rect.cy).catch(() => {});
+        } else {
+          await cdpUserGestureSubmit(tabId).catch(() => null);
+          await sendToContentWithInject(tabId, { type: "step_try_submit", strategy: "nudge_click" }).catch(() => null);
+        }
+        subState = await checkSubmitted(4000);
+      });
+    });
+  }
   if (!subState.submitted && !subState.rateLimited) subState = await checkSubmitted(5000);
   if (!subState.submitted && !subState.rateLimited && tracker.startedCount > apiStartsBeforeSubmit && !/^https:\/\/flow\.google\.com\/?(\?.*)?$/i.test(urlBeforeSubmit)) {
     subState = { submitted: true, reason: "api_started" };
