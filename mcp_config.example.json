@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "google-flow": {
+      "command": "python",
+      "args": [
+        "/absolute/path/to/google-flow-mcp/server.py"
+      ]
+    }
+  }
+}

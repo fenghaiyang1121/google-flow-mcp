@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Google Flow Bridge (MCP)",
+  "version": "1.1.5",
+  "description": "连接本地 MCP Server 与已登录的 Google Labs Flow (labs.google/fx/tools/flow)，全自动提交生图并实时监测限流秒熔断。",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "alarms",
+    "storage",
+    "webRequest",
+    "debugger"
+  ],
+  "host_permissions": [
+    "https://flow.google.com/*",
+    "https://labs.google/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.googleapis.com/*",
+    "https://*.google.com/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://flow.google.com/*",
+        "https://labs.google/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Google Flow Bridge",
+    "default_popup": "popup.html"
+  }
+}

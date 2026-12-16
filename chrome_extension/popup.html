@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Google Flow Bridge</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; width: 320px; margin: 0; padding: 12px; background: #0f172a; color: #e2e8f0; font-size: 13px; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; }
+    .on { background: #16a34a; color: #fff; }
+    .off { background: #475569; color: #fff; }
+    .controls { display: flex; gap: 6px; margin-bottom: 10px; }
+    input { flex: 1; padding: 5px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; }
+    button { padding: 5px 10px; border-radius: 6px; border: 0; background: #2563eb; color: #fff; cursor: pointer; }
+    button:hover { background: #1d4ed8; }
+    .logs { max-height: 200px; overflow-y: auto; background: #020617; border: 1px solid #1e293b; border-radius: 6px; padding: 8px; font-family: ui-monospace, Consolas, monospace; font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <strong>Google Flow Bridge <span id="ver"></span></strong>
+    <span id="status" class="badge off">未连接</span>
+  </div>
+  <div class="row">
+    <span>Flow 标签页: <strong id="tabs">0</strong></span>
+    <span>运行中任务: <strong id="tasks">0</strong></span>
+  </div>
+  <div class="controls">
+    <input id="port" type="number" value="18924" min="1024" max="65535" />
+    <button id="reconnect">重连</button>
+    <button id="probe">诊断</button>
+  </div>
+  <div id="logs" class="logs">加载中...</div>
+  <script src="popup.js"></script>
+</body>
+</html>

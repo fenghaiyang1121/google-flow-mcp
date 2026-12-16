@@ -1,0 +1,1354 @@
+#!/usr/bin/env python3
+"""
+Google Flow MCP Server v1.2.1 (Stdio + Local WebSocket/HTTP Bridge + Auto Rate-Limit Circuit Breaker)
+
+架构：
+  MCP Client (Antigravity / Cursor / Claude Desktop / etc.)
+      <-- stdio JSON-RPC -->
+  server.py (FastMCP + aiohttp Bridge on 127.0.0.1:18924)
+      └── WebSocket (/ws) --> Chrome MV3 Extension (Service Worker 驱动无冻结 + webRequest 实时抓限流)
+          └── https://flow.google.com
+
+核心特性：
+- 彻底免手动提交：在用户已登录的真实 Chrome 里自动填写提示词、挂载参考图并通过 CDP 真实点击提交。
+- 限流秒级熔断不卡对话：实时监听底层请求与页面提示，遇到 429/403/限流几秒内立刻返回清晰状态。
+- 5 路并发 + 5 大 Nano Banana 3 专属工具小程序全面 MCP 化。
+- 后台任务机制防 MCP 180s 超时：超过 150s 先返 pending + job_id，完成后无损封装 RGBA PNG 落盘。
+- Leader/Follower 多窗口无缝复用 18924 端口，256MiB 大图回传上限。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import mimetypes
+import os
+import struct
+import sys
+import time
+import uuid
+from contextlib import asynccontextmanager
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+from mcp.server.fastmcp import FastMCP
+
+try:
+    from PIL import Image as PILImage
+except ImportError:
+    PILImage = None
+
+SERVER_VERSION = "1.2.1"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
+MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "5")))
+MAX_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MB
+DEFAULT_RATE_LIMIT_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_COOLDOWN_SECONDS", "300"))
+
+LOG_DIR = Path(__file__).resolve().parent
+LOG_FILE = LOG_DIR / "flow_bridge.log"
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(sys.stderr),
+    ],
+)
+logger = logging.getLogger("google-flow-mcp")
+
+
+def _detect_image_info(data: bytes) -> tuple[str, tuple[int, int] | None]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return ".png", (w, h)
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg", None
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return ".webp", None
+    if data.startswith(b"GIF8"):
+        return ".gif", None
+    return ".png", None
+
+
+def _encode_reference_image(file_path: str) -> dict[str, Any]:
+    p = Path(file_path).expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"参考图不存在: {file_path}")
+    raw = p.read_bytes()
+    if not raw:
+        raise ValueError(f"参考图为空文件: {file_path}")
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("image/"):
+        ext, _ = _detect_image_info(raw)
+        mime = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }.get(ext, "image/png")
+    return {
+        "name": p.name,
+        "localPath": str(p),
+        "mimeType": mime,
+        "size": len(raw),
+        "base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def _resolve_output_targets(
+    output_path: str, count: int, detected_exts: list[str]
+) -> list[Path]:
+    base = Path(output_path).expanduser().resolve()
+    base.parent.mkdir(parents=True, exist_ok=True)
+    targets: list[Path] = []
+    for idx in range(count):
+        ext = base.suffix or detected_exts[idx] or ".png"
+        if count == 1:
+            targets.append(base.with_suffix(ext))
+        else:
+            targets.append(base.with_name(f"{base.stem}_{idx + 1}{ext}"))
+    return targets
+
+
+class FlowBridge:
+    """
+    本地 Bridge，支持 Leader / Follower 双模式：
+    - Leader：独占 127.0.0.1:18924，提供 /ws（连 Chrome 扩展）、/health、/api/command
+    - Follower：自动通过 HTTP 转发命令到 Leader，支持多客户端窗口并发共享
+    """
+
+    def __init__(self, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
+        self.host = host
+        self.port = port
+        self.mode: str = "init"
+        self.runner: web.AppRunner | None = None
+        self.ws: web.WebSocketResponse | None = None
+        self.ext_info: dict[str, Any] = {}
+        self.last_seen: float = 0.0
+        self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._concurrency_sem = asyncio.Semaphore(MAX_CONCURRENCY)
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._cooldown_until: float = 0.0
+        self._last_rate_limit_reason: str = ""
+
+    def _get_session_lock(self, session_id: str | None) -> asyncio.Lock | None:
+        if not session_id:
+            return None
+        lock = self._session_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_id] = lock
+        return lock
+
+    @property
+    def extension_connected(self) -> bool:
+        return self.ws is not None and not self.ws.closed
+
+    @property
+    def cooldown_remaining(self) -> int:
+        return max(0, int(round(self._cooldown_until - time.time())))
+
+    def record_rate_limit(self, seconds: int, reason: str) -> None:
+        until = time.time() + max(30, seconds)
+        if until > self._cooldown_until:
+            self._cooldown_until = until
+        self._last_rate_limit_reason = reason
+        logger.warning("Flow 触发本地冷却熔断 (%ds): %s", seconds, reason)
+
+    async def start(self) -> None:
+        app = web.Application(client_max_size=MAX_PAYLOAD_BYTES)
+        app.router.add_get("/health", self._handle_health)
+        app.router.add_get("/ws", self._handle_ws)
+        app.router.add_post("/api/command", self._handle_http_command)
+        app.router.add_post("/api/result", self._handle_http_result)
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, self.host, self.port)
+        try:
+            await site.start()
+            self.runner = runner
+            self.mode = "leader"
+            logger.info(
+                "Google Flow Bridge 启动成功 (LEADER 模式): ws://%s:%d/ws (最大并发=%d)",
+                self.host,
+                self.port,
+                MAX_CONCURRENCY,
+            )
+        except OSError as exc:
+            await runner.cleanup()
+            self.mode = "follower"
+            logger.info(
+                "端口 %d 已有 Leader 运行，切换 FOLLOWER 转发模式 (%s)",
+                self.port,
+                exc,
+            )
+
+    async def stop(self) -> None:
+        if self.ws and not self.ws.closed:
+            await self.ws.close()
+        if self.runner:
+            await self.runner.cleanup()
+            self.runner = None
+
+    async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(
+            max_msg_size=MAX_PAYLOAD_BYTES,
+            heartbeat=25.0,
+            autoping=True,
+        )
+        await ws.prepare(request)
+
+        if self.ws and not self.ws.closed:
+            logger.info("检测到新的 Flow Chrome 扩展连接，平滑替换旧连接")
+            try:
+                await self.ws.close(code=4000, message=b"replaced")
+            except Exception:
+                pass
+
+        self.ws = ws
+        self.last_seen = time.time()
+        logger.info("Flow Chrome 扩展已连接 WebSocket")
+
+        try:
+            async for msg in ws:
+                self.last_seen = time.time()
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    await self._on_ws_message(data)
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    logger.warning("Flow WebSocket 异常: %s", ws.exception())
+        finally:
+            if self.ws is ws:
+                self.ws = None
+                logger.info("Flow Chrome 扩展 WebSocket 已断开")
+                for req_id, fut in list(self.pending.items()):
+                    if not fut.done():
+                        fut.set_exception(
+                            RuntimeError("任务执行期间 Flow Chrome 扩展断开连接，请检查扩展是否仍在运行")
+                        )
+                    self.pending.pop(req_id, None)
+        return ws
+
+    async def _on_ws_message(self, data: dict[str, Any]) -> None:
+        msg_type = data.get("type")
+        if msg_type == "hello":
+            self.ext_info = {
+                "version": data.get("version"),
+                "flowTabs": data.get("flowTabs", []),
+                "managedSessions": data.get("managedSessions", []),
+                "connectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            logger.info("Flow 扩展握手完成: version=%s tabs=%d", data.get("version"), len(data.get("flowTabs", [])))
+            return
+        if msg_type == "ping":
+            if self.ws and not self.ws.closed:
+                await self.ws.send_json({"type": "pong", "ts": time.time()})
+            return
+        if msg_type == "tabs_update":
+            self.ext_info["flowTabs"] = data.get("flowTabs", [])
+            if "managedSessions" in data:
+                self.ext_info["managedSessions"] = data["managedSessions"]
+            return
+        if msg_type == "progress":
+            logger.info(
+                "[Flow任务 %s] %s",
+                data.get("requestId", "?"),
+                data.get("message", ""),
+            )
+            return
+        if msg_type == "result":
+            req_id = data.get("requestId")
+            fut = self.pending.pop(req_id, None)
+            if fut and not fut.done():
+                fut.set_result(data)
+
+    def _local_status(self) -> dict[str, Any]:
+        connected = self.extension_connected
+        return {
+            "ok": True,
+            "serverVersion": SERVER_VERSION,
+            "mode": self.mode,
+            "bridgeUrl": f"ws://{self.host}:{self.port}/ws",
+            "maxConcurrency": MAX_CONCURRENCY,
+            "activeRequests": len(self.pending),
+            "extensionConnected": connected,
+            "lastSeenSecondsAgo": round(time.time() - self.last_seen, 1)
+            if self.last_seen
+            else None,
+            "cooldownSeconds": self.cooldown_remaining,
+            "lastRateLimitReason": self._last_rate_limit_reason if self.cooldown_remaining > 0 else "",
+            "extensionInfo": self.ext_info if connected else None,
+        }
+
+    async def _handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response(self._local_status())
+
+    async def _handle_http_command(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        timeout = float(payload.get("timeoutSeconds", 150)) + 25.0
+        try:
+            result = await self._send_command_as_leader(payload, timeout=timeout)
+            return web.json_response(result)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_http_result(self, request: web.Request) -> web.Response:
+        """接收 Chrome 扩展通过 HTTP POST 回传的大体积多图结果（彻底规避 Chrome WebSocket 单帧大小上限）。"""
+        data = await request.json()
+        req_id = data.get("requestId")
+        fut = self.pending.pop(req_id, None)
+        if fut and not fut.done():
+            fut.set_result(data)
+            return web.json_response({"ok": True, "delivered": True})
+        return web.json_response({"ok": False, "delivered": False, "error": "requestId not pending"})
+
+    async def _dispatch_ws(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if not self.extension_connected:
+            raise RuntimeError(
+                f"Flow Chrome 扩展未连接本地 Bridge (ws://{self.host}:{self.port}/ws)。请确认：\n"
+                "1. 已在 chrome://extensions/ 加载 google_flow/chrome_extension 扩展；\n"
+                "2. Chrome 浏览器已打开且点击扩展图标显示「已连接」。"
+            )
+        req_id = str(uuid.uuid4())
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending[req_id] = fut
+        message = {**payload, "requestId": req_id}
+        try:
+            await self.ws.send_json(message)  # type: ignore[union-attr]
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self.pending.pop(req_id, None)
+            raise RuntimeError(
+                f"等待 Flow Chrome 扩展执行超时（>{int(timeout)}s），请查看对应 Flow 标签页状态。"
+            )
+        except Exception:
+            self.pending.pop(req_id, None)
+            raise
+
+    async def _send_command_as_leader(
+        self, payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        cmd_type = payload.get("type")
+        if cmd_type not in (
+            "generate_image",
+            "split_layers",
+            "grid_architect",
+            "sticker_maker",
+            "parallax_poster",
+            "mask_magic",
+        ):
+            return await self._dispatch_ws(payload, timeout=timeout)
+
+        # 若当前正处于限流冷却期且未显式强制跳过冷却，立刻秒拒不卡对话
+        if self.cooldown_remaining > 0 and not payload.get("ignoreCooldown"):
+            return {
+                "ok": False,
+                "rateLimited": True,
+                "cooldownSeconds": self.cooldown_remaining,
+                "error": (
+                    f"Google Flow 当前处于限流熔断冷却中（剩余 {self.cooldown_remaining}s，"
+                    f"原因：{self._last_rate_limit_reason or '近期触发限流'}），"
+                    "已秒级跳过防卡死，请等待冷却结束后重试。"
+                ),
+            }
+
+        session_lock = self._get_session_lock(payload.get("sessionId"))
+        if session_lock is not None:
+            async with session_lock:
+                async with self._concurrency_sem:
+                    res = await self._dispatch_ws(payload, timeout=timeout)
+        else:
+            async with self._concurrency_sem:
+                res = await self._dispatch_ws(payload, timeout=timeout)
+
+        if isinstance(res, dict) and res.get("rateLimited"):
+            cd = int(res.get("cooldownSeconds") or DEFAULT_RATE_LIMIT_COOLDOWN)
+            self.record_rate_limit(cd, str(res.get("error") or "Flow rate limited"))
+        return res
+
+    async def get_status(self) -> dict[str, Any]:
+        if self.mode == "leader":
+            return self._local_status()
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=8)
+            ) as session:
+                async with session.get(f"http://{self.host}:{self.port}/health") as resp:
+                    data = await resp.json()
+                    data["localProcessMode"] = "follower"
+                    return data
+        except Exception as exc:
+            return {
+                "ok": False,
+                "mode": "follower",
+                "error": f"无法连接本地 Flow Leader Bridge (http://{self.host}:{self.port}): {exc}",
+            }
+
+    async def send_command(
+        self, payload: dict[str, Any], timeout: float = 180.0
+    ) -> dict[str, Any]:
+        if self.mode == "leader":
+            return await self._send_command_as_leader(payload, timeout=timeout)
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=timeout + 15.0)
+        ) as session:
+            async with session.post(
+                f"http://{self.host}:{self.port}/api/command",
+                json=payload,
+            ) as resp:
+                return await resp.json()
+
+
+bridge = FlowBridge()
+
+
+@asynccontextmanager
+async def _lifespan(_server: FastMCP):
+    await bridge.start()
+    try:
+        yield
+    finally:
+        await bridge.stop()
+
+
+mcp = FastMCP("google-flow", lifespan=_lifespan)
+
+FLOW_JOBS: dict[str, dict[str, Any]] = {}
+TOOL_WAIT_BUDGET_SECONDS = float(os.environ.get("GOOGLE_FLOW_TOOL_BUDGET", "150"))
+
+
+@mcp.tool()
+async def flow_status() -> str:
+    """检查 Google Flow MCP 本地 Bridge、Chrome 扩展连接状态、Flow 标签页与限流冷却状态。"""
+    status = await bridge.get_status()
+    return json.dumps(status, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def flow_probe_dom(session_id: str | None = None) -> str:
+    """深度探测 https://labs.google/fx/tools/flow 页面真实 DOM（输入框、按钮、上传口、模型控件、Toast 与底层 API 请求）。"""
+    payload: dict[str, Any] = {"type": "probe_dom"}
+    if session_id:
+        payload["sessionId"] = session_id.strip()
+    result = await bridge.send_command(payload, timeout=25.0)
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+async def _run_and_save(
+    payload: dict[str, Any],
+    output_path: str,
+    effective_session_id: str,
+    timeout_seconds: int,
+) -> str:
+    rate_limited = False
+    cooldown_sec = 0
+    if True:
+        result = await bridge.send_command(payload, timeout=float(timeout_seconds) + 25.0)
+        if not result.get("ok"):
+            err = result.get("error") or "未知错误"
+            rate_limited = bool(result.get("rateLimited"))
+            cooldown_sec = int(result.get("cooldownSeconds") or (DEFAULT_RATE_LIMIT_COOLDOWN if rate_limited else 0))
+            detail: dict[str, Any] = {"ok": False, "error": err}
+            if rate_limited:
+                detail["rateLimited"] = True
+                detail["cooldownSeconds"] = cooldown_sec
+            if result.get("httpStatus") is not None:
+                detail["httpStatus"] = result["httpStatus"]
+            if result.get("tabId"):
+                detail["tabId"] = result["tabId"]
+            if result.get("debug"):
+                detail["debug"] = result["debug"]
+            logger.warning(
+                "Flow 生图失败 [session=%s tab=%s rateLimited=%s http=%s]: %s",
+                effective_session_id,
+                result.get("tabId"),
+                rate_limited,
+                result.get("httpStatus"),
+                err,
+            )
+            return json.dumps(detail, ensure_ascii=False, indent=2)
+
+        images = result.get("images") or []
+        if not images:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "Flow 扩展返回成功但未包含图片数据",
+                    "debug": result.get("debug"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        decoded_items: list[tuple[bytes, str, tuple[int, int] | None, dict[str, Any]]] = []
+        for item in images:
+            b64 = item.get("base64", "")
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw = base64.b64decode(b64)
+            ext, dims = _detect_image_info(raw)
+            decoded_items.append((raw, ext, dims, item))
+
+        target_paths = _resolve_output_targets(
+            output_path, len(decoded_items), [x[1] for x in decoded_items]
+        )
+
+        saved: list[dict[str, Any]] = []
+        for (raw, ext, dims, meta), save_path in zip(decoded_items, target_paths):
+            final_bytes = raw
+            final_ext = ext
+            final_dims = list(dims) if dims else [meta.get("width"), meta.get("height")]
+            has_alpha = None
+            target_ext = save_path.suffix.lower()
+
+            if PILImage is not None:
+                try:
+                    with PILImage.open(BytesIO(raw)) as im:
+                        final_dims = [im.width, im.height]
+                        has_alpha = "A" in im.getbands()
+                        ext_to_fmt = {
+                            ".png": "PNG",
+                            ".webp": "WEBP",
+                            ".jpg": "JPEG",
+                            ".jpeg": "JPEG",
+                            ".gif": "GIF",
+                        }
+                        desired_fmt = ext_to_fmt.get(target_ext)
+                        actual_fmt = (im.format or "").upper()
+                        if desired_fmt and actual_fmt != desired_fmt:
+                            buf = BytesIO()
+                            out_im = im.convert("RGB") if desired_fmt == "JPEG" else im
+                            save_kwargs: dict[str, Any] = {}
+                            if desired_fmt == "WEBP":
+                                save_kwargs["lossless"] = True
+                            elif desired_fmt == "JPEG":
+                                save_kwargs["quality"] = 95
+                            out_im.save(buf, format=desired_fmt, **save_kwargs)
+                            final_bytes = buf.getvalue()
+                            final_ext = target_ext
+                except Exception as conv_exc:
+                    logger.warning("Pillow 无损封装失败，按原始字节写入: %s", conv_exc)
+
+            save_path.write_bytes(final_bytes)
+            saved.append(
+                {
+                    "path": str(save_path),
+                    "bytes": len(final_bytes),
+                    "detectedFormat": ext.lstrip("."),
+                    "savedFormat": final_ext.lstrip("."),
+                    "pixelSize": final_dims,
+                    "hasAlpha": has_alpha,
+                    "sourceUrl": meta.get("sourceUrl"),
+                }
+            )
+            logger.info("已保存 Flow 生成图片: %s (%d bytes)", save_path, len(final_bytes))
+
+        summary = {
+            "ok": True,
+            "count": len(saved),
+            "savedFiles": saved,
+            "sessionId": effective_session_id,
+            "tabId": result.get("tabId"),
+            "uploadMethod": result.get("uploadMethod"),
+            "elapsedSeconds": result.get("elapsedSeconds"),
+        }
+        return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+async def _flow_job_runner(
+    job_id: str,
+    payload: dict[str, Any],
+    output_path: str,
+    sid: str,
+    tsec: int,
+) -> None:
+    job = FLOW_JOBS[job_id]
+    try:
+        job["result"] = await _run_and_save(payload, output_path, sid, tsec)
+    except Exception as exc:
+        job["result"] = json.dumps(
+            {"ok": False, "error": f"Flow 后台生图任务异常: {exc}"},
+            ensure_ascii=False,
+            indent=2,
+        )
+    finally:
+        job["done"] = True
+        job["finishedAt"] = time.time()
+        logger.info("Flow 后台生图任务结束: %s", job_id)
+
+
+@mcp.tool()
+async def flow_generate_image(
+    prompt: str,
+    output_path: str,
+    reference_images: list[str] | None = None,
+    aspect_ratio: str | None = None,
+    session_id: str | None = None,
+    new_project: bool = False,
+    timeout_seconds: int = 160,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过已登录的 Chrome 扩展全自动操作 Google Flow (https://flow.google.com) 生成图片并无损保存至本地。
+    内置网络级限流监测：一旦遇 429/403/限流提示几秒内立刻中止并进入本地冷却熔断，绝不卡死对话！
+
+    Args:
+        prompt: 生图提示词（建议英文，透明底素材可写明 transparent background / isolated PNG with true alpha）。
+        output_path: 图片保存绝对路径（如 /out/hero.png；生成多张时自动加 _1, _2）。
+        reference_images: 可选，参考图绝对路径列表（用于垫图生成/风格统一）。
+        aspect_ratio: 可选，画幅比例提示（如 "1:1"、"16:9"、"9:16"、"4:3"）。
+        session_id: 建议传入当前会话 ID，实现 1 对 1 专属 Flow 项目标签页复用。
+        new_project: 是否强制在 Flow 中新建一个空白项目（默认 false 复用已绑定项目页）。
+        timeout_seconds: 最大等待生成秒数（默认 160）。
+        ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
+    """
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        return json.dumps({"ok": False, "error": "prompt 不能为空"}, ensure_ascii=False)
+
+    encoded_refs: list[dict[str, Any]] = []
+    if reference_images:
+        for img_path in reference_images:
+            encoded_refs.append(_encode_reference_image(img_path))
+
+    effective_session_id = (
+        session_id.strip() if session_id and session_id.strip() else f"flow_{uuid.uuid4().hex[:8]}"
+    )
+
+    payload: dict[str, Any] = {
+        "type": "generate_image",
+        "prompt": clean_prompt,
+        "referenceImages": encoded_refs,
+        "aspectRatio": aspect_ratio.strip() if aspect_ratio else None,
+        "sessionId": effective_session_id,
+        "newProject": bool(new_project),
+        "timeoutSeconds": max(30, min(int(timeout_seconds), 480)),
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    job_id = f"flow_job_{uuid.uuid4().hex[:10]}"
+    now = time.time()
+    for old_id, old_job in list(FLOW_JOBS.items()):
+        if old_job.get("done") and now - float(old_job.get("finishedAt") or 0) > 1800:
+            FLOW_JOBS.pop(old_id, None)
+
+    FLOW_JOBS[job_id] = {
+        "jobId": job_id,
+        "sessionId": effective_session_id,
+        "outputPath": str(Path(output_path).expanduser().resolve()),
+        "startedAt": now,
+        "finishedAt": None,
+        "done": False,
+        "result": None,
+    }
+    task = asyncio.create_task(
+        _flow_job_runner(
+            job_id,
+            payload,
+            output_path,
+            effective_session_id,
+            payload["timeoutSeconds"],
+        )
+    )
+    FLOW_JOBS[job_id]["task"] = task
+
+    wait_budget = min(float(payload["timeoutSeconds"]) + 20.0, TOOL_WAIT_BUDGET_SECONDS)
+    done_set, _ = await asyncio.wait({task}, timeout=wait_budget)
+    if task in done_set:
+        return str(FLOW_JOBS[job_id]["result"])
+
+    return json.dumps(
+        {
+            "ok": False,
+            "pending": True,
+            "jobId": job_id,
+            "sessionId": effective_session_id,
+            "outputPath": FLOW_JOBS[job_id]["outputPath"],
+            "message": (
+                f"Flow 生图任务仍在后台执行中（已运行 {int(time.time() - now)}s）。"
+                f"为避免 MCP 180 秒超时中断，已先行返回 jobId={job_id}；"
+                "请等待 20~40 秒后调用 flow_get_result(job_id) 获取落盘结果。"
+            ),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def flow_get_result(job_id: str) -> str:
+    """查询后台运行中的 Flow 生图/分图层任务状态或直接获取已落盘结果。"""
+    job = FLOW_JOBS.get((job_id or "").strip())
+    if not job:
+        return json.dumps(
+            {"ok": False, "error": f"未找到任务 {job_id}（可能已过期或由其他窗口发起）"},
+            ensure_ascii=False,
+            indent=2,
+        )
+    if job["done"]:
+        return str(job["result"])
+
+    elapsed = int(time.time() - float(job["startedAt"]))
+    return json.dumps(
+        {
+            "ok": False,
+            "pending": True,
+            "jobId": job["jobId"],
+            "sessionId": job["sessionId"],
+            "outputPath": job["outputPath"],
+            "elapsedSeconds": elapsed,
+            "message": f"Flow 任务仍在后台运行中（已运行 {elapsed}s），请稍后再次调用 flow_get_result。",
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _sanitize_layer_name(name: str, fallback: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in (name or "").strip().lower())
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    cleaned = cleaned.strip("_")
+    return cleaned or fallback
+
+
+async def _run_split_layers_and_save(
+    payload: dict[str, Any],
+    output_dir: str,
+    effective_session_id: str,
+    timeout_seconds: int,
+) -> str:
+    result = await bridge.send_command(payload, timeout=timeout_seconds + 35)
+    if not result.get("ok"):
+        return json.dumps(result, ensure_ascii=False, indent=2)
+
+    layers = result.get("layers") or []
+    if not layers:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "Flow Image Extract 执行完成但未提取到有效透明图层",
+                "rawResult": {k: v for k, v in result.items() if k != "layers"},
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    saved_layers: list[dict[str, Any]] = []
+    canvas_w = int((result.get("canvasSize") or {}).get("width") or 0)
+    canvas_h = int((result.get("canvasSize") or {}).get("height") or 0)
+
+    for idx, layer in enumerate(layers):
+        b64 = layer.get("base64") or ""
+        if "," in b64 and b64.startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        raw = base64.b64decode(b64)
+        ext, dims = _detect_image_info(raw)
+        has_alpha = None
+        final_bytes = raw
+        final_ext = ext
+        final_dims = list(dims) if dims else [
+            int(layer.get("naturalWidth") or layer.get("width") or 0),
+            int(layer.get("naturalHeight") or layer.get("height") or 0),
+        ]
+
+        if PILImage is not None:
+            try:
+                with PILImage.open(BytesIO(raw)) as im:
+                    has_alpha = "A" in im.getbands()
+                    final_dims = [im.width, im.height]
+                    if ext != ".png":
+                        buf = BytesIO()
+                        im.save(buf, format="PNG")
+                        final_bytes = buf.getvalue()
+                        final_ext = ".png"
+            except Exception as conv_exc:
+                logger.warning("图层 Pillow 只读校验异常，按原始字节写入: %s", conv_exc)
+
+        raw_name = str(layer.get("name") or f"layer_{idx}")
+        safe_name = _sanitize_layer_name(raw_name, f"layer_{idx}")
+        file_name = f"{idx:02d}_{safe_name}{final_ext}"
+        save_path = out_root / file_name
+        save_path.write_bytes(final_bytes)
+
+        if final_dims[0] > canvas_w:
+            canvas_w = final_dims[0]
+        if final_dims[1] > canvas_h:
+            canvas_h = final_dims[1]
+
+        saved_layers.append(
+            {
+                "zOrder": idx,
+                "name": raw_name,
+                "file": file_name,
+                "path": str(save_path),
+                "bytes": len(final_bytes),
+                "pixelSize": final_dims,
+                "x": int(layer.get("left") or 0),
+                "y": int(layer.get("top") or 0),
+                "width": int(layer.get("width") or final_dims[0]),
+                "height": int(layer.get("height") or final_dims[1]),
+                "zTransform": layer.get("zTransform"),
+                "hasAlpha": has_alpha,
+            }
+        )
+        logger.info("已保存 Flow 拆分图层: %s (%d bytes, %s)", save_path, len(final_bytes), final_dims)
+
+    manifest = {
+        "sourceImage": payload.get("imagePath"),
+        "canvasSize": {"width": canvas_w, "height": canvas_h},
+        "layerCount": len(saved_layers),
+        "toolUrl": result.get("toolUrl"),
+        "elapsedSeconds": result.get("elapsedSeconds"),
+        "layers": saved_layers,
+    }
+    manifest_path = out_root / "layers_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    summary = {
+        "ok": True,
+        "count": len(saved_layers),
+        "outputDir": str(out_root),
+        "manifestPath": str(manifest_path),
+        "canvasSize": manifest["canvasSize"],
+        "layers": saved_layers,
+        "sessionId": effective_session_id,
+        "tabId": result.get("tabId"),
+        "toolUrl": result.get("toolUrl"),
+        "elapsedSeconds": result.get("elapsedSeconds"),
+    }
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+async def _flow_split_job_runner(
+    job_id: str,
+    payload: dict[str, Any],
+    output_dir: str,
+    sid: str,
+    tsec: int,
+) -> None:
+    job = FLOW_JOBS[job_id]
+    try:
+        job["result"] = await _run_split_layers_and_save(payload, output_dir, sid, tsec)
+    except Exception as exc:
+        job["result"] = json.dumps(
+            {"ok": False, "error": f"Flow 后台分图层任务异常: {exc}"},
+            ensure_ascii=False,
+            indent=2,
+        )
+    finally:
+        job["done"] = True
+        job["finishedAt"] = time.time()
+        logger.info("Flow 后台分图层任务结束: %s", job_id)
+
+
+@mcp.tool()
+async def flow_split_layers(
+    image_path: str,
+    output_dir: str,
+    session_id: str | None = None,
+    timeout_seconds: int = 180,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过 Google Flow 内置 Nano Banana 3 分图层工具（Image Extract）全自动将一张平面图片（UI 效果图 / 角色立绘 / 场景图）
+    拆分为多个独立透明背景（RGBA）PNG 图层（并自动补全被前景遮挡的区域），同时输出带精确坐标的 layers_manifest.json。
+
+    Args:
+        image_path: 待拆分图片的本地绝对路径（PNG/JPG/WEBP）。
+        output_dir: 拆分后各透明图层 PNG 与 layers_manifest.json 的保存目录（绝对路径，自动创建）。
+        session_id: 可选，会话 ID（留空时自动分配独立并发槽位，支持最多 5 路真并行同时拆图互不干扰）。
+        timeout_seconds: 最大等待拆分秒数（默认 180）。
+        ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
+    """
+    src_path = Path(image_path).expanduser().resolve()
+    if not src_path.exists() or not src_path.is_file():
+        return json.dumps(
+            {"ok": False, "error": f"待拆分图片不存在: {src_path}"},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    effective_session_id = (
+        session_id.strip() if session_id and session_id.strip() else f"flow_split_{uuid.uuid4().hex[:8]}"
+    )
+    tsec = max(45, min(int(timeout_seconds), 480))
+
+    payload: dict[str, Any] = {
+        "type": "split_layers",
+        "imagePath": str(src_path),
+        "sessionId": effective_session_id,
+        "timeoutSeconds": tsec,
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    job_id = f"flow_split_{uuid.uuid4().hex[:10]}"
+    now = time.time()
+    for old_id, old_job in list(FLOW_JOBS.items()):
+        if old_job.get("done") and now - float(old_job.get("finishedAt") or 0) > 1800:
+            FLOW_JOBS.pop(old_id, None)
+
+    FLOW_JOBS[job_id] = {
+        "jobId": job_id,
+        "sessionId": effective_session_id,
+        "outputPath": str(Path(output_dir).expanduser().resolve()),
+        "startedAt": now,
+        "finishedAt": None,
+        "done": False,
+        "result": None,
+    }
+    task = asyncio.create_task(
+        _flow_split_job_runner(job_id, payload, output_dir, effective_session_id, tsec)
+    )
+    FLOW_JOBS[job_id]["task"] = task
+
+    wait_budget = min(float(tsec) + 20.0, TOOL_WAIT_BUDGET_SECONDS)
+    done_set, _ = await asyncio.wait({task}, timeout=wait_budget)
+    if task in done_set:
+        return str(FLOW_JOBS[job_id]["result"])
+
+    return json.dumps(
+        {
+            "ok": False,
+            "pending": True,
+            "jobId": job_id,
+            "sessionId": effective_session_id,
+            "outputPath": FLOW_JOBS[job_id]["outputPath"],
+            "message": (
+                f"Flow 图层拆分仍在后台执行中（已运行 {int(time.time() - now)}s）。"
+                f"为避免 MCP 180 秒超时中断，已先行返回 jobId={job_id}；"
+                "请等待 20~40 秒后调用 flow_get_result(job_id) 获取全部透明图层与 layers_manifest.json。"
+            ),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _save_b64_as_png(b64_str: str, save_path: Path) -> dict[str, Any]:
+    """无损解包并按标准 PNG 容器写入，严禁修改任何 RGBA 像素。"""
+    clean_b64 = b64_str.split(",", 1)[1] if ("," in b64_str and b64_str.startswith("data:")) else b64_str
+    raw = base64.b64decode(clean_b64)
+    ext, dims = _detect_image_info(raw)
+    has_alpha = None
+    final_bytes = raw
+    final_dims = list(dims) if dims else [0, 0]
+
+    if PILImage is not None:
+        try:
+            with PILImage.open(BytesIO(raw)) as im:
+                has_alpha = "A" in im.getbands()
+                final_dims = [im.width, im.height]
+                if ext != ".png":
+                    buf = BytesIO()
+                    im.save(buf, format="PNG")
+                    final_bytes = buf.getvalue()
+        except Exception as exc:
+            logger.warning("Pillow 无损 PNG 容器转换跳过: %s", exc)
+
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    save_path.write_bytes(final_bytes)
+    return {
+        "path": str(save_path),
+        "bytes": len(final_bytes),
+        "pixelSize": final_dims,
+        "hasAlpha": has_alpha,
+    }
+
+
+async def _dispatch_bg_job(
+    job_prefix: str,
+    session_id: str,
+    output_target: str,
+    timeout_seconds: int,
+    coro_factory,
+) -> str:
+    job_id = f"{job_prefix}_{uuid.uuid4().hex[:10]}"
+    now = time.time()
+    for old_id, old_job in list(FLOW_JOBS.items()):
+        if old_job.get("done") and now - float(old_job.get("finishedAt") or 0) > 1800:
+            FLOW_JOBS.pop(old_id, None)
+
+    FLOW_JOBS[job_id] = {
+        "jobId": job_id,
+        "sessionId": session_id,
+        "outputPath": output_target,
+        "startedAt": now,
+        "finishedAt": None,
+        "done": False,
+        "result": None,
+    }
+
+    async def _runner() -> None:
+        try:
+            FLOW_JOBS[job_id]["result"] = await coro_factory()
+        except Exception as exc:
+            FLOW_JOBS[job_id]["result"] = json.dumps(
+                {"ok": False, "error": f"Flow 工具后台任务异常: {exc}"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        finally:
+            FLOW_JOBS[job_id]["done"] = True
+            FLOW_JOBS[job_id]["finishedAt"] = time.time()
+
+    task = asyncio.create_task(_runner())
+    FLOW_JOBS[job_id]["task"] = task
+
+    wait_budget = min(float(timeout_seconds) + 20.0, TOOL_WAIT_BUDGET_SECONDS)
+    done_set, _ = await asyncio.wait({task}, timeout=wait_budget)
+    if task in done_set:
+        return str(FLOW_JOBS[job_id]["result"])
+
+    return json.dumps(
+        {
+            "ok": False,
+            "pending": True,
+            "jobId": job_id,
+            "sessionId": session_id,
+            "outputPath": output_target,
+            "message": (
+                f"Flow 工具任务仍在后台执行中（已运行 {int(time.time() - now)}s）。"
+                f"为避免 MCP 180 秒超时中断，已先行返回 jobId={job_id}；"
+                "请等待 20~40 秒后调用 flow_get_result(job_id) 获取落盘结果。"
+            ),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def flow_grid_architect(
+    prompt: str,
+    output_dir: str,
+    aspect_ratio: str = "16:9",
+    mode: str = "unified",
+    enhance_to_1k: bool = False,
+    timeout_seconds: int = 180,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过 Google Flow 内置工具「Grid Architect」一次生成风格完全一致的多格图集，并自动按格拆出多张独立单图保存至本地。
+    非常适合游戏开发批量产道具图标、技能图标套组、角色多表情/多动作序列帧与分镜。
+
+    Args:
+        prompt: 主题或分镜提示词（建议英文，如 4 种风格统一的 RPG 药水图标 / 角色 4 格动作）。
+        output_dir: 独立单图与 grid_manifest.json 的保存目录绝对路径（自动创建）。
+        aspect_ratio: 画面比例（如 "16:9"、"1:1"、"9:16"，默认 "16:9"）。
+        mode: 模式："unified"（统一主题，默认）、"sequence"（分镜序列）、"wizard"（脚本自动分镜）。
+        enhance_to_1k: 是否在生成后自动触发「ENHANCE ALL TO 1K」把全部单格超分增强到 1K 高清（默认 false，开启耗时增加约 40s）。
+        timeout_seconds: 最大等待秒数（默认 180）。
+        ignore_cooldown: 是否强制忽略本地限流冷却（默认 false）。
+    """
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        return json.dumps({"ok": False, "error": "prompt 不能为空"}, ensure_ascii=False)
+
+    out_root = Path(output_dir).expanduser().resolve()
+    tsec = max(45, min(int(timeout_seconds), 480))
+    payload = {
+        "type": "grid_architect",
+        "prompt": clean_prompt,
+        "aspectRatio": (aspect_ratio or "16:9").strip(),
+        "mode": (mode or "unified").strip().lower(),
+        "enhanceTo1k": bool(enhance_to_1k),
+        "sessionId": "flow_grid_architect",
+        "timeoutSeconds": tsec,
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    async def _exec() -> str:
+        res = await bridge.send_command(payload, timeout=tsec + 35)
+        if not res.get("ok"):
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        shots = res.get("shots") or []
+        if not shots:
+            return json.dumps({"ok": False, "error": "Grid Architect 未返回有效单格图"}, ensure_ascii=False, indent=2)
+        out_root.mkdir(parents=True, exist_ok=True)
+        saved = []
+        for idx, s in enumerate(shots, start=1):
+            save_path = out_root / f"{idx:02d}_shot_{idx}.png"
+            info = _save_b64_as_png(s.get("base64") or "", save_path)
+            saved.append({"index": idx, "file": save_path.name, **info})
+        manifest_path = out_root / "grid_manifest.json"
+        manifest = {
+            "prompt": clean_prompt,
+            "mode": payload["mode"],
+            "enhanceTo1k": bool(enhance_to_1k),
+            "count": len(saved),
+            "toolUrl": res.get("toolUrl"),
+            "elapsedSeconds": res.get("elapsedSeconds"),
+            "shots": saved,
+        }
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return json.dumps(
+            {
+                "ok": True,
+                "count": len(saved),
+                "outputDir": str(out_root),
+                "manifestPath": str(manifest_path),
+                "shots": saved,
+                "tabId": res.get("tabId"),
+                "elapsedSeconds": res.get("elapsedSeconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return await _dispatch_bg_job("flow_grid", "flow_grid_architect", str(out_root), tsec, _exec)
+
+
+@mcp.tool()
+async def flow_sticker_maker(
+    output_path: str,
+    prompt: str | None = None,
+    image_path: str | None = None,
+    style: str = "no_style",
+    material: str = "flat",
+    border: bool = True,
+    timeout_seconds: int = 160,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过 Google Flow Nano Banana 3 工具「Sticker Maker」生成原生透明底（RGBA）贴纸/道具图标/徽章 PNG。
+    支持纯文生贴纸（传 prompt）与图片转贴纸（传 image_path，可额外附 prompt 描述风格调整）。
+
+    Args:
+        output_path: 输出 PNG 文件绝对路径（如 D:/assets/potion_sticker.png）。
+        prompt: 贴纸描述提示词（文生模式必填；图转模式可选用于风格修改）。
+        image_path: 可选，参考/原图本地绝对路径（传入则进入图转贴纸模式）。
+        style: 风格预设："no_style"（默认）、"die_cut_vinyl"、"risograph"、"woven_patch"、"polymer_clay"、"emblem"。
+        material: 材质质感："flat"（默认）、"glossy"、"matte"、"puffy_3d"、"holographic"、"gold_foil"、"chrome_foil"、"glitter"。
+        border: 是否开启贴纸白色外描边（默认 true；做纯游戏图标不想带白边可设为 false）。
+        timeout_seconds: 最大等待秒数（默认 160）。
+        ignore_cooldown: 是否强制忽略本地限流冷却（默认 false）。
+    """
+    clean_prompt = (prompt or "").strip()
+    src_str = ""
+    if image_path and image_path.strip():
+        src_p = Path(image_path).expanduser().resolve()
+        if not src_p.exists() or not src_p.is_file():
+            return json.dumps({"ok": False, "error": f"输入图片不存在: {src_p}"}, ensure_ascii=False)
+        src_str = str(src_p)
+    if not clean_prompt and not src_str:
+        return json.dumps({"ok": False, "error": "prompt 与 image_path 至少需要提供一个"}, ensure_ascii=False)
+
+    dst_path = Path(output_path).expanduser().resolve()
+    if dst_path.suffix.lower() != ".png":
+        dst_path = dst_path.with_suffix(".png")
+    tsec = max(45, min(int(timeout_seconds), 480))
+    payload = {
+        "type": "sticker_maker",
+        "prompt": clean_prompt,
+        "imagePath": src_str,
+        "style": (style or "no_style").strip().lower(),
+        "material": (material or "flat").strip().lower(),
+        "border": bool(border),
+        "sessionId": "flow_sticker_maker",
+        "timeoutSeconds": tsec,
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    async def _exec() -> str:
+        res = await bridge.send_command(payload, timeout=tsec + 35)
+        if not res.get("ok"):
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        img = res.get("image") or {}
+        if not img.get("base64"):
+            return json.dumps({"ok": False, "error": "Sticker Maker 未返回有效透明贴纸图像"}, ensure_ascii=False, indent=2)
+        info = _save_b64_as_png(img["base64"], dst_path)
+        return json.dumps(
+            {
+                "ok": True,
+                **info,
+                "style": res.get("style"),
+                "material": res.get("material"),
+                "border": res.get("border"),
+                "tabId": res.get("tabId"),
+                "toolUrl": res.get("toolUrl"),
+                "elapsedSeconds": res.get("elapsedSeconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return await _dispatch_bg_job("flow_sticker", "flow_sticker_maker", str(dst_path), tsec, _exec)
+
+
+@mcp.tool()
+async def flow_parallax_poster(
+    output_dir: str,
+    image_path: str | None = None,
+    prompt: str | None = None,
+    aspect_ratio: str = "3:4",
+    timeout_seconds: int = 200,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过 Google Flow Nano Banana 3 工具「Parallax Poster」将 2D 场景/海报一键拆成 2.5D 景深视差多层（原生 RGBA 透明 PNG + 每层语义名与精确 Z 深度）。
+    支持传入已有平面图拆层（传 image_path），或纯文字直接生成并拆层（传 prompt）。适合横版卷轴/主界面多层视差背景！
+
+    Args:
+        output_dir: 各视差图层 PNG 与 parallax_manifest.json 的保存目录绝对路径（自动创建）。
+        image_path: 可选，待拆分为 2.5D 视差层的本地图片绝对路径。
+        prompt: 可选，若不传 image_path，则按此描述文字直接生成海报并自动拆成多层 2.5D 图层。
+        aspect_ratio: 文字生成时的画幅比例："2:3"、"3:4"（默认）、"4:5"、"9:16"、"1:1"。
+        timeout_seconds: 最大等待秒数（默认 200）。
+        ignore_cooldown: 是否强制忽略本地限流冷却（默认 false）。
+    """
+    clean_prompt = (prompt or "").strip()
+    src_str = ""
+    if image_path and image_path.strip():
+        src_p = Path(image_path).expanduser().resolve()
+        if not src_p.exists() or not src_p.is_file():
+            return json.dumps({"ok": False, "error": f"输入图片不存在: {src_p}"}, ensure_ascii=False)
+        src_str = str(src_p)
+    if not clean_prompt and not src_str:
+        return json.dumps({"ok": False, "error": "image_path 与 prompt 至少需要提供一个"}, ensure_ascii=False)
+
+    out_root = Path(output_dir).expanduser().resolve()
+    tsec = max(60, min(int(timeout_seconds), 480))
+    payload = {
+        "type": "parallax_poster",
+        "imagePath": src_str,
+        "prompt": clean_prompt,
+        "aspectRatio": (aspect_ratio or "3:4").strip(),
+        "sessionId": "flow_parallax_poster",
+        "timeoutSeconds": tsec,
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    async def _exec() -> str:
+        res = await bridge.send_command(payload, timeout=tsec + 35)
+        if not res.get("ok"):
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        layers = res.get("layers") or []
+        if not layers:
+            return json.dumps({"ok": False, "error": "Parallax Poster 未返回有效 2.5D 视差层"}, ensure_ascii=False, indent=2)
+        out_root.mkdir(parents=True, exist_ok=True)
+        saved = []
+        for idx, layer in enumerate(layers):
+            raw_name = str(layer.get("name") or f"layer_{idx}")
+            safe = _sanitize_layer_name(raw_name, f"layer_{idx}")
+            save_path = out_root / f"{idx:02d}_{safe}.png"
+            info = _save_b64_as_png(layer.get("base64") or "", save_path)
+            saved.append(
+                {
+                    "zOrder": idx,
+                    "name": raw_name,
+                    "zDepth": layer.get("zDepth"),
+                    "file": save_path.name,
+                    **info,
+                }
+            )
+        manifest_path = out_root / "parallax_manifest.json"
+        manifest = {
+            "sourceImage": src_str or None,
+            "prompt": clean_prompt or None,
+            "layerCount": len(saved),
+            "toolUrl": res.get("toolUrl"),
+            "elapsedSeconds": res.get("elapsedSeconds"),
+            "layers": saved,
+        }
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        return json.dumps(
+            {
+                "ok": True,
+                "count": len(saved),
+                "outputDir": str(out_root),
+                "manifestPath": str(manifest_path),
+                "layers": saved,
+                "tabId": res.get("tabId"),
+                "elapsedSeconds": res.get("elapsedSeconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return await _dispatch_bg_job("flow_parallax", "flow_parallax_poster", str(out_root), tsec, _exec)
+
+
+@mcp.tool()
+async def flow_mask_magic(
+    image_path: str,
+    prompt: str,
+    output_path: str,
+    select_points: list[list[float]] | None = None,
+    timeout_seconds: int = 160,
+    ignore_cooldown: bool = False,
+) -> str:
+    """
+    通过 Google Flow 工具「Mask Magic」（内置 Nano Banana Pro 自动升级为 Nano Banana 3）进行 AI 语义分割选区与局部精准重绘。
+    非常适合角色局部换装、换武器、换帽子/表情、精修局部穿帮而不改动原图其余像素！
+
+    Args:
+        image_path: 待局部编辑的原图本地绝对路径。
+        prompt: 局部重绘指令（英文效果最佳，如 "replace the wizard hat with a golden Viking helmet"）。
+        output_path: 编辑完成后的 PNG 保存绝对路径。
+        select_points: 归一化点击坐标列表 [[x_ratio, y_ratio], ...]，范围 0.0~1.0（如 [[0.55, 0.25]] 表示点选画面中上方区域进行 SMART 语义分割；默认 [[0.5, 0.5]]）。
+        timeout_seconds: 最大等待秒数（默认 160）。
+        ignore_cooldown: 是否强制忽略本地限流冷却（默认 false）。
+    """
+    src_p = Path(image_path).expanduser().resolve()
+    if not src_p.exists() or not src_p.is_file():
+        return json.dumps({"ok": False, "error": f"待编辑图片不存在: {src_p}"}, ensure_ascii=False)
+    clean_prompt = (prompt or "").strip()
+    if not clean_prompt:
+        return json.dumps({"ok": False, "error": "prompt 不能为空"}, ensure_ascii=False)
+
+    dst_path = Path(output_path).expanduser().resolve()
+    if dst_path.suffix.lower() != ".png":
+        dst_path = dst_path.with_suffix(".png")
+    pts = select_points if (select_points and len(select_points) > 0) else [[0.5, 0.5]]
+    tsec = max(45, min(int(timeout_seconds), 480))
+    payload = {
+        "type": "mask_magic",
+        "imagePath": str(src_p),
+        "prompt": clean_prompt,
+        "selectPoints": pts,
+        "sessionId": "flow_mask_magic",
+        "timeoutSeconds": tsec,
+        "ignoreCooldown": bool(ignore_cooldown),
+    }
+
+    async def _exec() -> str:
+        res = await bridge.send_command(payload, timeout=tsec + 35)
+        if not res.get("ok"):
+            return json.dumps(res, ensure_ascii=False, indent=2)
+        img = res.get("image") or {}
+        if not img.get("base64"):
+            return json.dumps({"ok": False, "error": "Mask Magic 未返回有效重绘图像"}, ensure_ascii=False, indent=2)
+        info = _save_b64_as_png(img["base64"], dst_path)
+        return json.dumps(
+            {
+                "ok": True,
+                **info,
+                "selectPoints": res.get("selectPoints"),
+                "tabId": res.get("tabId"),
+                "toolUrl": res.get("toolUrl"),
+                "elapsedSeconds": res.get("elapsedSeconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    return await _dispatch_bg_job("flow_mask", "flow_mask_magic", str(dst_path), tsec, _exec)
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
