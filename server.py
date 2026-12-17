@@ -663,9 +663,24 @@ TOOL_WAIT_BUDGET_SECONDS = float(os.environ.get("GOOGLE_FLOW_TOOL_BUDGET", "150"
 
 
 @mcp.tool()
-async def flow_status() -> str:
-    """检查 Google Flow MCP 本地 Bridge、Chrome 扩展连接状态、Flow 标签页与限流冷却状态。"""
+async def flow_status(include_all_sessions: bool = False) -> str:
+    """
+    检查 Google Flow MCP 本地 Bridge、Chrome 扩展连接状态、Flow 标签页与限流冷却状态。
+
+    Args:
+        include_all_sessions: 默认 False，仅返回当前打开着标签页的活跃会话及总数统计（避免大量历史会话撑爆上下文）；传 True 返回全部历史会话映射。
+    """
     status = await bridge.get_status()
+    if not include_all_sessions and isinstance(status, dict):
+        ext = status.get("extensionInfo")
+        if isinstance(ext, dict) and isinstance(ext.get("managedSessions"), list):
+            all_sess = ext["managedSessions"]
+            active_sess = [s for s in all_sess if isinstance(s, dict) and s.get("tabId") is not None]
+            ext = dict(ext)
+            ext["managedSessionTotalCount"] = len(all_sess)
+            ext["managedSessions"] = active_sess
+            status = dict(status)
+            status["extensionInfo"] = ext
     return json.dumps(status, ensure_ascii=False, indent=2)
 
 
