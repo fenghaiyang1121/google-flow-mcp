@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.7";
+const EXT_VERSION = "1.1.8";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -1628,28 +1628,43 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
       emitProgress(reqId, `Flow 标签页 #${tabId} 上传参考图 (${i + 1}/${refImages.length})...`);
 
       let mountedMethod = null;
-      // 策略 1：若页面有「添加参考图片 / 上传」按钮且有本地绝对路径，用 CDP 拦截文件选择器直接原生注入（100% 真实上传！）
-      const upBtnInfo = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(() => null);
-      if (upBtnInfo && upBtnInfo.found && ref.localPath) {
-        await withBriefTabActivation(tabId, async () => {
-          await withUnminimizedWindow(tabId, async () => {
-            const freshRect = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(
-              () => upBtnInfo
-            );
-            const r = (freshRect && freshRect.rect) || upBtnInfo.rect;
-            if (r) {
-              try {
-                const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, ref.localPath);
-                if (cdpRes && cdpRes.ok) {
-                  mountedMethod = "cdp_file_chooser";
-                  await swSleep(1800);
+      const winMinimizedForUpload = await isTabWindowMinimized(tabId);
+      // 窗口最小化时优先走零弹窗的 content.js (file_input / paste) 上传，避免频繁把 Chrome 弹回桌面！
+      if (winMinimizedForUpload) {
+        const upSilent = await sendToContentWithInject(tabId, {
+          type: "step_upload_refs",
+          referenceImages: [ref],
+        }).catch(() => null);
+        if (upSilent && upSilent.ok) {
+          mountedMethod = upSilent.channel || "paste";
+          await swSleep(1600);
+        }
+      }
+
+      // 策略 1（窗口非最小化，或静默上传未命中时）：若页面有「添加参考图片 / 上传」按钮且有本地绝对路径，用 CDP 拦截文件选择器原生注入
+      if (!mountedMethod) {
+        const upBtnInfo = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(() => null);
+        if (upBtnInfo && upBtnInfo.found && ref.localPath) {
+          await withBriefTabActivation(tabId, async () => {
+            await withUnminimizedWindow(tabId, async () => {
+              const freshRect = await sendToContentWithInject(tabId, { type: "step_get_upload_button_rect" }).catch(
+                () => upBtnInfo
+              );
+              const r = (freshRect && freshRect.rect) || upBtnInfo.rect;
+              if (r) {
+                try {
+                  const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, ref.localPath);
+                  if (cdpRes && cdpRes.ok) {
+                    mountedMethod = "cdp_file_chooser";
+                    await swSleep(1800);
+                  }
+                } catch (err) {
+                  emitProgress(reqId, `CDP 拦截文件上传回退: ${err.message}`);
                 }
-              } catch (err) {
-                emitProgress(reqId, `CDP 拦截文件上传回退: ${err.message}`);
               }
-            }
+            });
           });
-        });
+        }
       }
 
       // 策略 2：回退到 content.js 的 file_input / paste
@@ -2639,44 +2654,57 @@ async function handleSplitLayers(msg) {
       throw new Error("Image Extract 沙箱 iframe 未就绪");
     }
     if ((initChk.data && initChk.data.planeCount > 0) || (initChk.data && initChk.data.isWorking)) {
-      emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层，自动重置清空...`);
-      await withBriefTabActivation(tab.id, async () => {
-        const resetBtn = await sendToContentWithInject(tab.id, {
-          type: "step_find_element_rect",
-          selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
-        }).catch(() => null);
-        if (resetBtn && resetBtn.found && resetBtn.rect) {
-          await cdpTrustedClick(tab.id, resetBtn.rect.cx, resetBtn.rect.cy);
-          await swSleep(900);
-          const confirmBtn = await sendToContentWithInject(tab.id, {
-            type: "step_find_element_rect",
-            textRegex: "^\\s*(重置|Reset)\\s*$",
-          }).catch(() => null);
-          if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
-            await cdpTrustedClick(tab.id, confirmBtn.rect.cx, confirmBtn.rect.cy);
-            await swSleep(1500);
-          }
-        }
-      });
-
-      // 等待清空完成，若未清空则 reload 兜底
-      let cleared = false;
-      for (let i = 0; i < 8; i++) {
-        const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-        if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
-          cleared = true;
-          break;
-        }
-        await swSleep(700);
-      }
-      if (!cleared) {
-        emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
+      const winMin = await isTabWindowMinimized(tab.id);
+      if (winMin) {
+        // 窗口最小化时直接静默刷新标签页清空旧图层，0 弹窗不打扰用户！
+        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层，静默刷新清空（窗口保持最小化）...`);
         await chrome.tabs.reload(tab.id);
         await waitForTabComplete(tab.id);
         for (let i = 0; i < 15; i++) {
           await swSleep(1000);
           const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
           if (c && c.found && c.data && c.data.hasFileInput) break;
+        }
+      } else {
+        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层，自动重置清空...`);
+        await withBriefTabActivation(tab.id, async () => {
+          const resetBtn = await sendToContentWithInject(tab.id, {
+            type: "step_find_element_rect",
+            selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
+          }).catch(() => null);
+          if (resetBtn && resetBtn.found && resetBtn.rect) {
+            await cdpTrustedClick(tab.id, resetBtn.rect.cx, resetBtn.rect.cy);
+            await swSleep(900);
+            const confirmBtn = await sendToContentWithInject(tab.id, {
+              type: "step_find_element_rect",
+              textRegex: "^\\s*(重置|Reset)\\s*$",
+            }).catch(() => null);
+            if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
+              await cdpTrustedClick(tab.id, confirmBtn.rect.cx, confirmBtn.rect.cy);
+              await swSleep(1500);
+            }
+          }
+        });
+
+        // 等待清空完成，若未清空则 reload 兜底
+        let cleared = false;
+        for (let i = 0; i < 8; i++) {
+          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+          if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
+            cleared = true;
+            break;
+          }
+          await swSleep(700);
+        }
+        if (!cleared) {
+          emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
+          await chrome.tabs.reload(tab.id);
+          await waitForTabComplete(tab.id);
+          for (let i = 0; i < 15; i++) {
+            await swSleep(1000);
+            const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+            if (c && c.found && c.data && c.data.hasFileInput) break;
+          }
         }
       }
     }
