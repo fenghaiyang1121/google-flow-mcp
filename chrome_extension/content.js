@@ -2,7 +2,7 @@
 // 纯原子 DOM 指令（零长轮询），兼容 Flow 首页 Create Image 表单与项目画布续写/垫图/图层探索
 
 (() => {
-  const CONTENT_VER = "1.0.8";
+  const CONTENT_VER = "1.0.9";
   if (window.__GOOGLE_FLOW_CONTENT_VER__ === CONTENT_VER) {
     return;
   }
@@ -953,6 +953,39 @@
           return;
         }
         sendResponse({ ok: false, tried: "none", foundBtn: false });
+        return;
+      }
+
+      if (message.type === "step_click_model_switch") {
+        const want = String(message.modelName || "").trim().toLowerCase();
+        const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(isVisible);
+        let hit = null;
+        for (const b of btns) {
+          const txt = `${b.innerText || ""} ${b.getAttribute("aria-label") || ""}`.replace(/\s+/g, " ").trim();
+          const low = txt.toLowerCase();
+          if (!/(switch to|切换|改用)/i.test(low)) continue;
+          if (!want || low.includes(want)) {
+            hit = b;
+            break;
+          }
+        }
+        if (hit) {
+          if (typeof hit.scrollIntoView === "function") {
+            try { hit.scrollIntoView({ block: "center", inline: "center", behavior: "instant" }); } catch (_) {}
+          }
+          const rect = getElementCenterRect(hit);
+          clickButtonProperly(hit);
+          const chatSig = scanChatFailureSignals();
+          sendResponse({
+            ok: true,
+            clicked: true,
+            label: (hit.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80),
+            rect,
+            quotaHits: chatSig.quotaHits,
+          });
+        } else {
+          sendResponse({ ok: false, clicked: false });
+        }
         return;
       }
 

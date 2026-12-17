@@ -46,7 +46,7 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.2.2"
+SERVER_VERSION = "1.2.3"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
 MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "5")))
@@ -832,6 +832,7 @@ async def flow_generate_image(
     new_project: bool = False,
     timeout_seconds: int = 160,
     ignore_cooldown: bool = False,
+    fallback_model: str | None = None,
 ) -> str:
     """
     通过已登录的 Chrome 扩展全自动操作 Google Flow (https://flow.google.com) 生成图片并无损保存至本地。
@@ -846,6 +847,7 @@ async def flow_generate_image(
         new_project: 是否强制在 Flow 中新建一个空白项目（默认 false 复用已绑定项目页）。
         timeout_seconds: 最大等待生成秒数（默认 160）。
         ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
+        fallback_model: 可选，当 Nano Banana 3 每日限额耗尽时自动点击页面切换的备选模型名（如 "Nano Banana Pro"、"Nano Banana 2.1"、"Nano Banana 2 Lite"）。仅推荐用于不需要原生透明底的背景图、海报、UI 效果图；需要原生透明底（RGBA）的素材请保持默认 None。
     """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -869,6 +871,7 @@ async def flow_generate_image(
         "newProject": bool(new_project),
         "timeoutSeconds": max(30, min(int(timeout_seconds), 480)),
         "ignoreCooldown": bool(ignore_cooldown),
+        "fallbackModel": fallback_model.strip() if fallback_model and fallback_model.strip() else None,
     }
 
     job_id = f"flow_job_{uuid.uuid4().hex[:10]}"

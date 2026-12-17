@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.10";
+const EXT_VERSION = "1.1.11";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -1771,6 +1771,9 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
         baselinePolicyHits,
       }).catch(() => null);
       if (st && st.rateLimitText) {
+        if (String(msg.fallbackModel || "").trim()) {
+          return { submitted: true, reason: "quota_reply_needs_fallback" };
+        }
         return { submitted: false, rateLimited: true, rateLimitText: st.rateLimitText };
       }
       if (urlChanged || (st && (st.inputCleared || st.generating || st.imageCount > 0))) {
@@ -1889,6 +1892,8 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
   let lastCount = 0;
   let lastFlushAt = Date.now();
   let flushCount = 0;
+  let fallbackSwitched = false;
+  const fallbackModel = String(msg.fallbackModel || "").trim();
   const genStartedAt = Date.now();
 
   while (Date.now() < genDeadline) {
@@ -1913,6 +1918,36 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
     });
 
     if (poll && poll.rateLimitText) {
+      // 若调用方显式指定了 fallbackModel（如背景/UI 效果图传 "Nano Banana Pro"），自动点击切换按钮续跑！
+      if (fallbackModel && !fallbackSwitched) {
+        const swRes = await sendToContentWithInject(tabId, {
+          type: "step_click_model_switch",
+          modelName: fallbackModel,
+        }).catch(() => null);
+        if (swRes && swRes.ok && swRes.clicked) {
+          fallbackSwitched = true;
+          baselineQuotaHits = Math.max(baselineQuotaHits + 1, Number(swRes.quotaHits) || baselineQuotaHits + 1);
+          emitProgress(
+            reqId,
+            `Flow 标签页 #${tabId} Nano Banana 3 每日限额耗尽，已自动切换至备选模型「${swRes.label || fallbackModel}」继续生成...`
+          );
+          // 兼容部分情况下需真点击才能触发 prompt_suggestion
+          await swSleep(1800);
+          const afterSw = await sendToContentWithInject(tabId, {
+            type: "step_poll_generation",
+            existingSrcs: Array.from(existingSrcSet),
+            baselineQuotaHits,
+            baselinePolicyHits,
+          }).catch(() => null);
+          if (afterSw && !afterSw.generating && afterSw.imageCount === 0 && swRes.rect) {
+            await withBriefTabActivation(tabId, async () => {
+              await cdpTrustedClick(tabId, swRes.rect.cx, swRes.rect.cy).catch(() => {});
+            });
+          }
+          await swSleep(1200);
+          continue;
+        }
+      }
       const debug = await sendToContentWithInject(tabId, { type: "probe_dom" }).catch(() => null);
       return {
         ok: false,
