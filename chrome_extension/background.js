@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.8";
+const EXT_VERSION = "1.1.9";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -466,21 +466,46 @@ let activationPendingCount = 0;
 const savedOrigActiveTabByWindow = new Map();
 const minimizedWindowRestoreDepth = new Map(); // windowId -> nested depth
 
+async function callWin32WindowApi(action, extra = {}) {
+  try {
+    const resp = await fetch(`http://127.0.0.1:${currentPort}/api/win32_window`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, ...extra }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (_) {
+    return null;
+  }
+}
+
 async function withUnminimizedWindow(tabId, fn) {
   let windowId = null;
   let restoredHere = false;
+  let win32Token = null;
   try {
     const tab = await chrome.tabs.get(tabId);
     windowId = tab.windowId;
     const win = await chrome.windows.get(windowId);
     if (win && win.state === "minimized") {
-      const prevDepth = minimizedWindowRestoreDepth.get(windowId) || 0;
-      minimizedWindowRestoreDepth.set(windowId, prevDepth + 1);
-      restoredHere = true;
-      if (prevDepth === 0) {
-        // focused: false 仅在后台唤醒 Chrome 合成器，绝不抢用户当前键盘和前台焦点
-        await chrome.windows.update(windowId, { state: "normal", focused: false });
-        await swSleep(350);
+      // 优先走本机 Win32 屏幕外隐身唤醒（0 闪屏、绝不把浏览器弹到桌面上！）
+      const w32 = await callWin32WindowApi("wake_offscreen", {
+        titleHint: tab.title || "Chrome",
+        maxHoldSeconds: 12,
+      });
+      if (w32 && w32.ok && w32.woken && w32.token) {
+        win32Token = w32.token;
+        await swSleep(300);
+      } else if (!w32 || !w32.supported) {
+        // 仅在非 Windows 或老版本服务端不支持 Win32 隐身接口时，回退常规 chrome.windows.update
+        const prevDepth = minimizedWindowRestoreDepth.get(windowId) || 0;
+        minimizedWindowRestoreDepth.set(windowId, prevDepth + 1);
+        restoredHere = true;
+        if (prevDepth === 0) {
+          await chrome.windows.update(windowId, { state: "normal", focused: false });
+          await swSleep(350);
+        }
       }
     } else if (minimizedWindowRestoreDepth.has(windowId)) {
       minimizedWindowRestoreDepth.set(windowId, (minimizedWindowRestoreDepth.get(windowId) || 0) + 1);
@@ -491,6 +516,9 @@ async function withUnminimizedWindow(tabId, fn) {
   try {
     return await fn();
   } finally {
+    if (win32Token) {
+      await callWin32WindowApi("restore", { token: win32Token }).catch(() => {});
+    }
     if (restoredHere && typeof windowId === "number") {
       const nextDepth = Math.max(0, (minimizedWindowRestoreDepth.get(windowId) || 1) - 1);
       if (nextDepth === 0) {
