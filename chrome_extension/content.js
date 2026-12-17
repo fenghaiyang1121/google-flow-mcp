@@ -2,7 +2,7 @@
 // 纯原子 DOM 指令（零长轮询），兼容 Flow 首页 Create Image 表单与项目画布续写/垫图/图层探索
 
 (() => {
-  const CONTENT_VER = "1.0.7";
+  const CONTENT_VER = "1.0.8";
   if (window.__GOOGLE_FLOW_CONTENT_VER__ === CONTENT_VER) {
     return;
   }
@@ -393,7 +393,43 @@
     return { ok: false, error: "no_upload_target" };
   }
 
-  function detectStatusBanners() {
+  function scanChatFailureSignals() {
+    const raw = ((document.body && document.body.innerText) || "").replace(/\r\n/g, "\n");
+    const quotaPatterns = [
+      /0\s+images?\s+left\s+in\s+its\s+daily\s+(?:limit|quota)[^\n]{0,140}/gi,
+      /(?:reached|exceeded|hit)\s+(?:your|its)?\s*daily\s+(?:limit|quota)[^\n]{0,140}/gi,
+      /已达(?:到)?每日(?:上限|限额|配额)[^\n]{0,100}/g,
+      /今日(?:剩余|可用)?\s*0\s*张[^\n]{0,80}/g,
+    ];
+    const policyPatterns = [
+      /This result was blocked[^\n]{0,160}/gi,
+      /本次生成不计费[^\n]{0,80}/g,
+      /violates?\s+our\s+(?:content\s+)?(?:policies|guidelines)[^\n]{0,120}/gi,
+      /因可能包含[^\n]{0,80}(?:被拦截|无法生成|被阻止)/g,
+    ];
+    const collect = (patterns) => {
+      const hits = [];
+      for (const re of patterns) {
+        let m;
+        while ((m = re.exec(raw)) !== null) {
+          const s = (m[0] || "").trim();
+          if (s) hits.push(s);
+          if (hits.length >= 50) break;
+        }
+      }
+      return hits;
+    };
+    const quotaMatches = collect(quotaPatterns);
+    const policyMatches = collect(policyPatterns);
+    return {
+      quotaHits: quotaMatches.length,
+      lastQuotaText: quotaMatches.length > 0 ? quotaMatches[quotaMatches.length - 1] : "",
+      policyHits: policyMatches.length,
+      lastPolicyText: policyMatches.length > 0 ? policyMatches[policyMatches.length - 1] : "",
+    };
+  }
+
+  function detectStatusBanners(baselineQuotaHits = null, baselinePolicyHits = null) {
     const nodes = Array.from(
       document.querySelectorAll(
         '[role="alert"], [role="status"], [data-sonner-toast], .toast, .snackbar, mat-snack-bar-container, .mdc-snackbar, [class*="toast" i], [class*="error" i], [class*="alert" i]'
@@ -411,19 +447,35 @@
     let rateLimitText = "";
     let policyErrorText = "";
     if (
-      /(too many requests|rate limit|limit reached|quota|try again later|high demand|busy|out of credits|insufficient credits|频率|限流|次数已达|积分不足|额度不足|稍后再试|请求过多)/i.test(
+      /(too many requests|rate limit|limit reached|quota|0 images left|daily limit|try again later|high demand|busy|out of credits|insufficient credits|频率|限流|次数已达|积分不足|额度不足|稍后再试|请求过多)/i.test(
         joined
       )
     ) {
       rateLimitText = joined;
     } else if (
-      /(policy|violat|unsafe|blocked|cannot generate|could not generate|something went wrong|failed to generate|违反|安全政策|无法生成|生成失败)/i.test(
+      /(policy|violat|unsafe|blocked|cannot generate|could not generate|something went wrong|failed to generate|本次生成不计费|违反|安全政策|无法生成|生成失败)/i.test(
         joined
       )
     ) {
       policyErrorText = joined;
     }
-    return { bannerTexts: unique, rateLimitText, policyErrorText };
+
+    // 增量检测对话正文中的新出现限额回复 / 审核拒图卡片（对比提交前基线，绝不误判历史旧记录）
+    const chatSig = scanChatFailureSignals();
+    if (!rateLimitText && baselineQuotaHits !== null && chatSig.quotaHits > baselineQuotaHits) {
+      rateLimitText = chatSig.lastQuotaText;
+    }
+    if (!policyErrorText && baselinePolicyHits !== null && chatSig.policyHits > baselinePolicyHits) {
+      policyErrorText = chatSig.lastPolicyText;
+    }
+
+    return {
+      bannerTexts: unique,
+      rateLimitText,
+      policyErrorText,
+      quotaHits: chatSig.quotaHits,
+      policyHits: chatSig.policyHits,
+    };
   }
 
   function normalizeImageBaseUrl(url) {
@@ -816,7 +868,12 @@
         const existingSrcs = Array.from(document.querySelectorAll("img"))
           .map((i) => i.src)
           .filter(Boolean);
-        sendResponse({ existingSrcs });
+        const chatSig = scanChatFailureSignals();
+        sendResponse({
+          existingSrcs,
+          baselineQuotaHits: chatSig.quotaHits,
+          baselinePolicyHits: chatSig.policyHits,
+        });
         return;
       }
 
@@ -902,7 +959,9 @@
       if (message.type === "step_poll_generation") {
         const existingSrcSet = new Set(message.existingSrcs || []);
         const imgs = collectCandidateImages(existingSrcSet);
-        const banners = detectStatusBanners();
+        const baseQ = typeof message.baselineQuotaHits === "number" ? message.baselineQuotaHits : 0;
+        const baseP = typeof message.baselinePolicyHits === "number" ? message.baselinePolicyHits : 0;
+        const banners = detectStatusBanners(baseQ, baseP);
         const input = findPromptInput();
         const inputCleared = Boolean(input && getPromptInputText(input).length === 0);
         sendResponse({
@@ -911,7 +970,7 @@
           imageCount: imgs.length,
           imageUrls: imgs.map((i) => i.src),
           rateLimitText: banners.rateLimitText,
-          policyErrorText: banners.policyErrorText,
+          policyErrorText: imgs.length === 0 ? banners.policyErrorText : "",
           bannerTexts: banners.bannerTexts,
         });
         return;

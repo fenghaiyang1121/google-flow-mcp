@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.9";
+const EXT_VERSION = "1.1.10";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -1645,6 +1645,8 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
 
   const baseline = await sendToContentWithInject(tabId, { type: "step_baseline" });
   const existingSrcSet = new Set((baseline && baseline.existingSrcs) || []);
+  let baselineQuotaHits = Number(baseline && baseline.baselineQuotaHits) || 0;
+  let baselinePolicyHits = Number(baseline && baseline.baselinePolicyHits) || 0;
 
   // 3. 如有参考图则逐张上传（优先 CDP 原生拦截文件选择器零弹窗注入，回退 paste）
   let uploadMethod = "none";
@@ -1728,6 +1730,10 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
     for (const s of (postUpBase && postUpBase.existingSrcs) || []) {
       existingSrcSet.add(s);
     }
+    if (postUpBase) {
+      baselineQuotaHits = Math.max(baselineQuotaHits, Number(postUpBase.baselineQuotaHits) || 0);
+      baselinePolicyHits = Math.max(baselinePolicyHits, Number(postUpBase.baselinePolicyHits) || 0);
+    }
   }
 
   // 4. 填写提示词（使用 React 原生 setter 兼容受控 textarea & Slate contenteditable）
@@ -1761,6 +1767,8 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
       const st = await sendToContentWithInject(tabId, {
         type: "step_poll_generation",
         existingSrcs: Array.from(existingSrcSet),
+        baselineQuotaHits,
+        baselinePolicyHits,
       }).catch(() => null);
       if (st && st.rateLimitText) {
         return { submitted: false, rateLimited: true, rateLimitText: st.rateLimitText };
@@ -1900,6 +1908,8 @@ async function orchestrateFlowGeneration(tabId, reqId, msg) {
     const poll = await sendToContentWithInject(tabId, {
       type: "step_poll_generation",
       existingSrcs: Array.from(existingSrcSet),
+      baselineQuotaHits,
+      baselinePolicyHits,
     });
 
     if (poll && poll.rateLimitText) {
