@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.12";
+const EXT_VERSION = "1.1.14";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -2716,147 +2716,199 @@ async function handleSplitLayers(msg) {
   let tab = null;
 
   try {
-    tab = await ensureImageExtractTab(reqId);
-    busyTabIds.add(tab.id);
-    const tracker = getTabApiTracker(tab.id);
-    const runStartAt = Date.now();
+    const overallDeadline = Date.now() + timeoutSeconds * 1000;
+    const maxAttempts = 2;
+    let splitReady = false;
+    let lastProgressText = "";
 
-    // 1. 若工具页里已有上一次拆分残留的图层（或有未清空的旧媒体），先自动点击「重置工具并清除媒体」清空
-    const initChk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS);
-    if (!initChk || !initChk.found) {
-      throw new Error("Image Extract 沙箱 iframe 未就绪");
-    }
-    const hasStaleResetBtn = await sendToContentWithInject(tab.id, {
-      type: "step_find_element_rect",
-      selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
-    }).catch(() => null);
-    if (
-      (initChk.data && initChk.data.planeCount > 0) ||
-      (initChk.data && initChk.data.isWorking) ||
-      (hasStaleResetBtn && hasStaleResetBtn.found)
-    ) {
-      emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层/媒体，自动重置清空（最小化时屏幕外静默执行）...`);
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      tab = await ensureImageExtractTab(reqId);
+      busyTabIds.add(tab.id);
+      const tracker = getTabApiTracker(tab.id);
+      const runStartAt = Date.now();
+
+      // 1. 若工具页里已有上一次拆分残留的图层（或有未清空的旧媒体），先自动点击「重置工具并清除媒体」清空
+      const initChk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS);
+      if (!initChk || !initChk.found) {
+        throw new Error("Image Extract 沙箱 iframe 未就绪");
+      }
+      const hasStaleResetBtn = await sendToContentWithInject(tab.id, {
+        type: "step_find_element_rect",
+        selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
+      }).catch(() => null);
+      if (
+        (initChk.data && initChk.data.planeCount > 0) ||
+        (initChk.data && initChk.data.isWorking) ||
+        (hasStaleResetBtn && hasStaleResetBtn.found)
+      ) {
+        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层/媒体，自动重置清空（最小化时屏幕外静默执行）...`);
+        await withUnminimizedWindow(tab.id, async () => {
+          await withBriefTabActivation(tab.id, async () => {
+            const resetBtn = await sendToContentWithInject(tab.id, {
+              type: "step_find_element_rect",
+              selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
+            }).catch(() => null);
+            if (resetBtn && resetBtn.found && resetBtn.rect) {
+              await cdpTrustedClick(tab.id, resetBtn.rect.cx, resetBtn.rect.cy);
+              await swSleep(900);
+              const confirmBtn = await sendToContentWithInject(tab.id, {
+                type: "step_find_element_rect",
+                textRegex: "^\\s*(重置|Reset)\\s*$",
+              }).catch(() => null);
+              if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
+                await cdpTrustedClick(tab.id, confirmBtn.rect.cx, confirmBtn.rect.cy);
+                await swSleep(1500);
+              }
+            }
+          });
+        });
+
+        // 等待清空完成，若未清空则 reload 兜底
+        let cleared = false;
+        for (let i = 0; i < 8; i++) {
+          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+          if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
+            cleared = true;
+            break;
+          }
+          await swSleep(700);
+        }
+        if (!cleared) {
+          emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
+          await chrome.tabs.reload(tab.id);
+          await waitForTabComplete(tab.id);
+          for (let i = 0; i < 15; i++) {
+            await swSleep(1000);
+            const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+            if (c && c.found && c.data && c.data.hasFileInput) break;
+          }
+        }
+      }
+
+      // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结）
+      emitProgress(
+        reqId,
+        `Flow Image Extract (#${tab.id}${attempt > 1 ? `, 第 ${attempt}/${maxAttempts} 次新页重试` : ""}) 注入待拆分图片并启动 Nano Banana 3 分图层...`
+      );
+      let injectRes = null;
       await withUnminimizedWindow(tab.id, async () => {
         await withBriefTabActivation(tab.id, async () => {
-          const resetBtn = await sendToContentWithInject(tab.id, {
-            type: "step_find_element_rect",
-            selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
-          }).catch(() => null);
-          if (resetBtn && resetBtn.found && resetBtn.rect) {
-            await cdpTrustedClick(tab.id, resetBtn.rect.cx, resetBtn.rect.cy);
-            await swSleep(900);
-            const confirmBtn = await sendToContentWithInject(tab.id, {
-              type: "step_find_element_rect",
-              textRegex: "^\\s*(重置|Reset)\\s*$",
-            }).catch(() => null);
-            if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
-              await cdpTrustedClick(tab.id, confirmBtn.rect.cx, confirmBtn.rect.cy);
-              await swSleep(1500);
-            }
+          injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
+          if (injectRes && injectRes.ok) {
+            await swSleep(3000);
           }
         });
       });
-
-      // 等待清空完成，若未清空则 reload 兜底
-      let cleared = false;
-      for (let i = 0; i < 8; i++) {
-        const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-        if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
-          cleared = true;
-          break;
-        }
-        await swSleep(700);
-      }
-      if (!cleared) {
-        emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
-        await chrome.tabs.reload(tab.id);
-        await waitForTabComplete(tab.id);
-        for (let i = 0; i < 15; i++) {
-          await swSleep(1000);
-          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-          if (c && c.found && c.data && c.data.hasFileInput) break;
-        }
-      }
-    }
-
-    // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结在 Analyzing image dimensions）
-    emitProgress(reqId, `Flow Image Extract (#${tab.id}) 注入待拆分图片并启动 Nano Banana 3 分图层...`);
-    let injectRes = null;
-    await withUnminimizedWindow(tab.id, async () => {
-      await withBriefTabActivation(tab.id, async () => {
-        injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
-        if (injectRes && injectRes.ok) {
-          await swSleep(3000);
-        }
-      });
-    });
-    if (!injectRes || !injectRes.ok) {
-      throw new Error((injectRes && injectRes.error) || "注入图片到 Image Extract 失败");
-    }
-
-    // 3. 轮询等待全部分层完成（实时监测 429/403 限流并秒级熔断）
-    const deadline = Date.now() + timeoutSeconds * 1000;
-    let lastProgressText = "";
-    let splitReady = false;
-    let sawWorking = false;
-
-    while (Date.now() < deadline) {
-      if (tracker.lastRateLimitAt >= runStartAt) {
-        await deliverResult({
-          type: "result",
-          requestId: reqId,
-          ok: false,
-          rateLimited: true,
-          httpStatus: tracker.lastRateLimitCode,
-          cooldownSeconds: 300,
-          tabId: tab.id,
-          error: `Flow 分图层触发限流/配额限制 (HTTP ${tracker.lastRateLimitCode})，已秒级熔断！`,
-        });
-        return;
+      if (!injectRes || !injectRes.ok) {
+        throw new Error((injectRes && injectRes.error) || "注入图片到 Image Extract 失败");
       }
 
-      const st = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-      if (st && st.found && st.data) {
-        const d = st.data;
-        if (d.isError) {
-          const isRl = /rate limit|too many requests|quota|credits|限流|额度/i.test(d.bodyTextSnippet || "");
+      // 3. 轮询等待全部分层完成（实时监测 429/403 限流并秒级熔断；上传/预处理 40s 真硬快判 + 自动换新页重试）
+      const uploadStartedAt = Date.now();
+      let enteredCloudExtract = false;
+      let stalledOnUpload = false;
+      let sawWorking = false;
+      let lastWakeAt = 0;
+      lastProgressText = "";
+
+      while (Date.now() < overallDeadline) {
+        if (tracker.lastRateLimitAt >= runStartAt) {
           await deliverResult({
             type: "result",
             requestId: reqId,
             ok: false,
-            rateLimited: isRl,
-            cooldownSeconds: isRl ? 300 : 0,
+            rateLimited: true,
+            httpStatus: tracker.lastRateLimitCode,
+            cooldownSeconds: 300,
             tabId: tab.id,
-            error: `Flow Image Extract 报错: ${d.bodyTextSnippet || "未知错误"}`,
+            error: `Flow 分图层触发限流/配额限制 (HTTP ${tracker.lastRateLimitCode})，已秒级熔断！`,
           });
           return;
         }
-        if (d.isDone) {
-          if (sawWorking || Date.now() - runStartAt > 8000) {
-            splitReady = true;
-            break;
-          }
-        } else if (d.isWorking) {
-          sawWorking = true;
-          const shortMsg = (d.bodyTextSnippet || "").slice(0, 80);
-          if (shortMsg && shortMsg !== lastProgressText) {
-            lastProgressText = shortMsg;
-            emitProgress(reqId, `Flow 分图层进度: ${shortMsg}`);
-          }
-          // 若仍在前端 Canvas 预处理阶段（Preparing image / Analyzing image），最小化时经屏幕外隐身唤醒 2s 打破帧冻结
-          if (/Preparing image|Analyzing image/i.test(shortMsg)) {
-            await withUnminimizedWindow(tab.id, async () => {
-              await withBriefTabActivation(tab.id, async () => {
-                await swSleep(2000);
-              });
+
+        const st = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+        if (st && st.found && st.data) {
+          const d = st.data;
+          if (d.isError) {
+            const isRl = /rate limit|too many requests|quota|credits|限流|额度/i.test(d.bodyTextSnippet || "");
+            await deliverResult({
+              type: "result",
+              requestId: reqId,
+              ok: false,
+              rateLimited: isRl,
+              cooldownSeconds: isRl ? 300 : 0,
+              tabId: tab.id,
+              error: `Flow Image Extract 报错: ${d.bodyTextSnippet || "未知错误"}`,
             });
+            return;
+          }
+          if (d.isDone) {
+            if (sawWorking || Date.now() - runStartAt > 8000) {
+              enteredCloudExtract = true;
+              splitReady = true;
+              break;
+            }
+          } else if (d.isWorking) {
+            sawWorking = true;
+            const shortMsg = (d.bodyTextSnippet || "").slice(0, 80);
+            if (shortMsg && shortMsg !== lastProgressText) {
+              lastProgressText = shortMsg;
+              emitProgress(reqId, `Flow 分图层进度: ${shortMsg}`);
+            }
+            if (/Extracting layers|Separating depth|Loading layers|Preparing layer/i.test(shortMsg)) {
+              enteredCloudExtract = true;
+            } else if (/Preparing image|Analyzing image|Uploading image/i.test(shortMsg)) {
+              if (Date.now() - lastWakeAt >= 8000) {
+                lastWakeAt = Date.now();
+                await withUnminimizedWindow(tab.id, async () => {
+                  await withBriefTabActivation(tab.id, async () => {
+                    await swSleep(2000);
+                  });
+                });
+              }
+            }
           }
         }
+
+        // 真·40 秒硬快判：从注入起 40s 仍未进入云端 Extracting layers（不受中间 DOM 文案闪烁影响），判定当前标签页上传挂死
+        if (!enteredCloudExtract && Date.now() - uploadStartedAt >= 40000) {
+          stalledOnUpload = true;
+          break;
+        }
+
+        await swSleep(2500);
       }
-      await swSleep(2500);
+
+      if (splitReady) {
+        break;
+      }
+
+      if (stalledOnUpload) {
+        const staleTabId = tab.id;
+        busyTabIds.delete(staleTabId);
+        reservedTabIds.delete(staleTabId);
+        tab = null;
+        try {
+          await chrome.tabs.remove(staleTabId);
+        } catch (_) {}
+
+        if (attempt < maxAttempts && Date.now() + 25000 < overallDeadline) {
+          emitProgress(
+            reqId,
+            `Flow 分图层在标签页 #${staleTabId} 上传/预处理超过 40s 无进展（${lastProgressText || "无进度"}），已自动关闭旧页并换干净新标签页重试 (${attempt + 1}/${maxAttempts})...`
+          );
+          await swSleep(800);
+          continue;
+        }
+        throw new Error(
+          `Flow 分图层上传/预处理连续 ${attempt} 次卡住超过 40s（最后状态: ${lastProgressText || "无进度"}），已自动快断并清理卡死标签页，请重试。`
+        );
+      }
+
+      break;
     }
 
-    if (!splitReady) {
+    if (!splitReady || !tab) {
       throw new Error(`等待 Flow Image Extract 分图层超时（>${timeoutSeconds}s），最后状态: ${lastProgressText}`);
     }
 
