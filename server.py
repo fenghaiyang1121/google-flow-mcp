@@ -46,12 +46,14 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.2.3"
+SERVER_VERSION = "1.2.6"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
-MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "5")))
+MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "10")))
+SPLIT_MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_SPLIT_MAX_CONCURRENCY", "5")))
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MB
-DEFAULT_RATE_LIMIT_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_COOLDOWN_SECONDS", "300"))
+DEFAULT_RATE_LIMIT_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_COOLDOWN_SECONDS", "180"))
+DAILY_QUOTA_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_DAILY_QUOTA_COOLDOWN", "600"))
 
 LOG_DIR = Path(__file__).resolve().parent
 LOG_FILE = LOG_DIR / "flow_bridge.log"
@@ -348,10 +350,15 @@ class FlowBridge:
         self.ext_info: dict[str, Any] = {}
         self.last_seen: float = 0.0
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._concurrency_sem = asyncio.Semaphore(MAX_CONCURRENCY)
+        self.pending_meta: dict[str, dict[str, Any]] = {}
+        # 生图(10路)与图层拆分(5路)使用完全独立的并发信号量与冷却熔断器
+        self._gen_sem = asyncio.Semaphore(MAX_CONCURRENCY)
+        self._split_sem = asyncio.Semaphore(SPLIT_MAX_CONCURRENCY)
         self._session_locks: dict[str, asyncio.Lock] = {}
-        self._cooldown_until: float = 0.0
-        self._last_rate_limit_reason: str = ""
+        self._gen_cooldown_until: float = 0.0
+        self._gen_rate_limit_reason: str = ""
+        self._split_cooldown_until: float = 0.0
+        self._split_rate_limit_reason: str = ""
 
     def _get_session_lock(self, session_id: str | None) -> asyncio.Lock | None:
         if not session_id:
@@ -366,16 +373,49 @@ class FlowBridge:
     def extension_connected(self) -> bool:
         return self.ws is not None and not self.ws.closed
 
+    @staticmethod
+    def _pool_for_cmd(cmd_type: str | None) -> str:
+        return "split" if cmd_type == "split_layers" else "gen"
+
+    def cooldown_remaining_for(self, pool: str) -> int:
+        until = self._split_cooldown_until if pool == "split" else self._gen_cooldown_until
+        return max(0, int(round(until - time.time())))
+
+    def cooldown_reason_for(self, pool: str) -> str:
+        if self.cooldown_remaining_for(pool) <= 0:
+            return ""
+        return self._split_rate_limit_reason if pool == "split" else self._gen_rate_limit_reason
+
     @property
     def cooldown_remaining(self) -> int:
-        return max(0, int(round(self._cooldown_until - time.time())))
+        return self.cooldown_remaining_for("gen")
 
-    def record_rate_limit(self, seconds: int, reason: str) -> None:
+    def record_rate_limit(self, seconds: int, reason: str, pool: str = "gen") -> None:
         until = time.time() + max(30, seconds)
-        if until > self._cooldown_until:
-            self._cooldown_until = until
-        self._last_rate_limit_reason = reason
-        logger.warning("Flow 触发本地冷却熔断 (%ds): %s", seconds, reason)
+        if pool == "split":
+            if until > self._split_cooldown_until:
+                self._split_cooldown_until = until
+            self._split_rate_limit_reason = reason
+            logger.warning("Flow 拆图层触发独立冷却熔断 (%ds): %s", seconds, reason)
+        else:
+            if until > self._gen_cooldown_until:
+                self._gen_cooldown_until = until
+            self._gen_rate_limit_reason = reason
+            logger.warning("Flow 生图触发独立冷却熔断 (%ds): %s", seconds, reason)
+
+    def clear_cooldown(self, pool: str = "all") -> dict[str, Any]:
+        cleared: list[str] = []
+        if pool in ("gen", "all") and self.cooldown_remaining_for("gen") > 0:
+            self._gen_cooldown_until = 0.0
+            self._gen_rate_limit_reason = ""
+            cleared.append("gen")
+        if pool in ("split", "all") and self.cooldown_remaining_for("split") > 0:
+            self._split_cooldown_until = 0.0
+            self._split_rate_limit_reason = ""
+            cleared.append("split")
+        if cleared:
+            logger.info("手动清除 Flow 本地冷却: %s", cleared)
+        return {"ok": True, "cleared": cleared, "status": self._local_status()}
 
     async def start(self) -> None:
         app = web.Application(client_max_size=MAX_PAYLOAD_BYTES)
@@ -384,6 +424,7 @@ class FlowBridge:
         app.router.add_post("/api/command", self._handle_http_command)
         app.router.add_post("/api/result", self._handle_http_result)
         app.router.add_post("/api/win32_window", self._handle_win32_window)
+        app.router.add_post("/api/clear_cooldown", self._handle_clear_cooldown)
 
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -393,10 +434,12 @@ class FlowBridge:
             self.runner = runner
             self.mode = "leader"
             logger.info(
-                "Google Flow Bridge 启动成功 (LEADER 模式): ws://%s:%d/ws (最大并发=%d)",
+                "Google Flow Bridge 启动成功 (LEADER v%s): ws://%s:%d/ws (生图并发=%d, 拆图并发=%d)",
+                SERVER_VERSION,
                 self.host,
                 self.port,
                 MAX_CONCURRENCY,
+                SPLIT_MAX_CONCURRENCY,
             )
         except OSError as exc:
             await runner.cleanup()
@@ -454,6 +497,7 @@ class FlowBridge:
                             RuntimeError("任务执行期间 Flow Chrome 扩展断开连接，请检查扩展是否仍在运行")
                         )
                     self.pending.pop(req_id, None)
+                    self.pending_meta.pop(req_id, None)
         return ws
 
     async def _on_ws_message(self, data: dict[str, Any]) -> None:
@@ -486,26 +530,78 @@ class FlowBridge:
         if msg_type == "result":
             req_id = data.get("requestId")
             fut = self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
             if fut and not fut.done():
                 fut.set_result(data)
 
     def _local_status(self) -> dict[str, Any]:
         connected = self.extension_connected
+        now = time.time()
+        gen_active = 0
+        split_active = 0
+        active_tasks: list[dict[str, Any]] = []
+        for req_id in list(self.pending.keys()):
+            meta = self.pending_meta.get(req_id)
+            if not meta:
+                continue
+            pool = meta.get("pool")
+            if pool == "split":
+                split_active += 1
+            elif pool == "gen":
+                gen_active += 1
+            if pool in ("gen", "split"):
+                active_tasks.append(
+                    {
+                        "requestId": req_id,
+                        "pool": pool,
+                        "cmdType": meta.get("cmdType", ""),
+                        "sessionId": meta.get("sessionId") or "unknown",
+                        "ageSeconds": max(0, int(round(now - meta.get("startedAt", now)))),
+                    }
+                )
+        gen_cd = self.cooldown_remaining_for("gen")
+        split_cd = self.cooldown_remaining_for("split")
         return {
             "ok": True,
             "serverVersion": SERVER_VERSION,
             "mode": self.mode,
             "bridgeUrl": f"ws://{self.host}:{self.port}/ws",
             "maxConcurrency": MAX_CONCURRENCY,
-            "activeRequests": len(self.pending),
+            "splitMaxConcurrency": SPLIT_MAX_CONCURRENCY,
+            "activeRequests": gen_active + split_active,
             "extensionConnected": connected,
             "lastSeenSecondsAgo": round(time.time() - self.last_seen, 1)
             if self.last_seen
             else None,
-            "cooldownSeconds": self.cooldown_remaining,
-            "lastRateLimitReason": self._last_rate_limit_reason if self.cooldown_remaining > 0 else "",
+            "cooldownSeconds": gen_cd,
+            "lastRateLimitReason": self.cooldown_reason_for("gen"),
+            "pools": {
+                "gen": {
+                    "active": gen_active,
+                    "cap": MAX_CONCURRENCY,
+                    "available": max(0, MAX_CONCURRENCY - gen_active) if (connected and gen_cd == 0) else 0,
+                    "cooldownSeconds": gen_cd,
+                    "reason": self.cooldown_reason_for("gen"),
+                },
+                "split": {
+                    "active": split_active,
+                    "cap": SPLIT_MAX_CONCURRENCY,
+                    "available": max(0, SPLIT_MAX_CONCURRENCY - split_active) if (connected and split_cd == 0) else 0,
+                    "cooldownSeconds": split_cd,
+                    "reason": self.cooldown_reason_for("split"),
+                },
+            },
+            "activeTasks": active_tasks,
             "extensionInfo": self.ext_info if connected else None,
         }
+
+    async def _handle_clear_cooldown(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        pool = str(body.get("pool") or "all").strip().lower()
+        return web.json_response(self.clear_cooldown(pool))
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response(self._local_status())
@@ -524,6 +620,7 @@ class FlowBridge:
         data = await request.json()
         req_id = data.get("requestId")
         fut = self.pending.pop(req_id, None)
+        self.pending_meta.pop(req_id, None)
         if fut and not fut.done():
             fut.set_result(data)
             return web.json_response({"ok": True, "delivered": True})
@@ -556,18 +653,36 @@ class FlowBridge:
             )
         req_id = str(uuid.uuid4())
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        cmd_type = str(payload.get("type") or "")
+        pool = (
+            "split"
+            if cmd_type == "split_layers"
+            else (
+                "gen"
+                if cmd_type in ("generate_image", "grid_architect", "sticker_maker", "parallax_poster", "mask_magic")
+                else "other"
+            )
+        )
         self.pending[req_id] = fut
+        self.pending_meta[req_id] = {
+            "pool": pool,
+            "cmdType": cmd_type,
+            "sessionId": str(payload.get("sessionId") or ""),
+            "startedAt": time.time(),
+        }
         message = {**payload, "requestId": req_id}
         try:
             await self.ws.send_json(message)  # type: ignore[union-attr]
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
             raise RuntimeError(
                 f"等待 Flow Chrome 扩展执行超时（>{int(timeout)}s），请查看对应 Flow 标签页状态。"
             )
         except Exception:
             self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
             raise
 
     async def _send_command_as_leader(
@@ -584,31 +699,37 @@ class FlowBridge:
         ):
             return await self._dispatch_ws(payload, timeout=timeout)
 
-        # 若当前正处于限流冷却期且未显式强制跳过冷却，立刻秒拒不卡对话
-        if self.cooldown_remaining > 0 and not payload.get("ignoreCooldown"):
+        pool = self._pool_for_cmd(cmd_type)
+        pool_label = "Flow 图层拆分" if pool == "split" else "Google Flow 生图"
+        pool_cd = self.cooldown_remaining_for(pool)
+        pool_reason = self.cooldown_reason_for(pool)
+
+        # 仅检查本池独立冷却期（生图日限额绝不阻塞图层拆分，反之亦然！）
+        if pool_cd > 0 and not payload.get("ignoreCooldown"):
             return {
                 "ok": False,
                 "rateLimited": True,
-                "cooldownSeconds": self.cooldown_remaining,
+                "cooldownSeconds": pool_cd,
                 "error": (
-                    f"Google Flow 当前处于限流熔断冷却中（剩余 {self.cooldown_remaining}s，"
-                    f"原因：{self._last_rate_limit_reason or '近期触发限流'}），"
-                    "已秒级跳过防卡死，请等待冷却结束后重试。"
+                    f"{pool_label} 当前处于独立限流熔断冷却中（剩余 {pool_cd}s，"
+                    f"原因：{pool_reason or '近期触发限流'}），"
+                    "已秒级跳过防卡死，请等待冷却结束后重试（或传 ignore_cooldown=True 强制尝试）。"
                 ),
             }
 
+        sem = self._split_sem if pool == "split" else self._gen_sem
         session_lock = self._get_session_lock(payload.get("sessionId"))
         if session_lock is not None:
             async with session_lock:
-                async with self._concurrency_sem:
+                async with sem:
                     res = await self._dispatch_ws(payload, timeout=timeout)
         else:
-            async with self._concurrency_sem:
+            async with sem:
                 res = await self._dispatch_ws(payload, timeout=timeout)
 
         if isinstance(res, dict) and res.get("rateLimited"):
             cd = int(res.get("cooldownSeconds") or DEFAULT_RATE_LIMIT_COOLDOWN)
-            self.record_rate_limit(cd, str(res.get("error") or "Flow rate limited"))
+            self.record_rate_limit(cd, str(res.get("error") or f"{pool_label} rate limited"), pool=pool)
         return res
 
     async def get_status(self) -> dict[str, Any]:
@@ -845,7 +966,7 @@ async def flow_generate_image(
     aspect_ratio: str | None = None,
     session_id: str | None = None,
     new_project: bool = False,
-    timeout_seconds: int = 160,
+    timeout_seconds: int = 120,
     ignore_cooldown: bool = False,
     fallback_model: str | None = None,
 ) -> str:
@@ -1373,7 +1494,7 @@ async def flow_sticker_maker(
     style: str = "no_style",
     material: str = "flat",
     border: bool = True,
-    timeout_seconds: int = 160,
+    timeout_seconds: int = 120,
     ignore_cooldown: bool = False,
 ) -> str:
     """
@@ -1541,7 +1662,7 @@ async def flow_mask_magic(
     prompt: str,
     output_path: str,
     select_points: list[list[float]] | None = None,
-    timeout_seconds: int = 160,
+    timeout_seconds: int = 120,
     ignore_cooldown: bool = False,
 ) -> str:
     """

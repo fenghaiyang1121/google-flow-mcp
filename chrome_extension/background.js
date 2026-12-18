@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.11";
+const EXT_VERSION = "1.1.12";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -2721,25 +2721,22 @@ async function handleSplitLayers(msg) {
     const tracker = getTabApiTracker(tab.id);
     const runStartAt = Date.now();
 
-    // 1. 若工具页里已有上一次拆分残留的图层，先自动点击「重置工具并清除媒体」清空
+    // 1. 若工具页里已有上一次拆分残留的图层（或有未清空的旧媒体），先自动点击「重置工具并清除媒体」清空
     const initChk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS);
     if (!initChk || !initChk.found) {
       throw new Error("Image Extract 沙箱 iframe 未就绪");
     }
-    if ((initChk.data && initChk.data.planeCount > 0) || (initChk.data && initChk.data.isWorking)) {
-      const winMin = await isTabWindowMinimized(tab.id);
-      if (winMin) {
-        // 窗口最小化时直接静默刷新标签页清空旧图层，0 弹窗不打扰用户！
-        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层，静默刷新清空（窗口保持最小化）...`);
-        await chrome.tabs.reload(tab.id);
-        await waitForTabComplete(tab.id);
-        for (let i = 0; i < 15; i++) {
-          await swSleep(1000);
-          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-          if (c && c.found && c.data && c.data.hasFileInput) break;
-        }
-      } else {
-        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层，自动重置清空...`);
+    const hasStaleResetBtn = await sendToContentWithInject(tab.id, {
+      type: "step_find_element_rect",
+      selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
+    }).catch(() => null);
+    if (
+      (initChk.data && initChk.data.planeCount > 0) ||
+      (initChk.data && initChk.data.isWorking) ||
+      (hasStaleResetBtn && hasStaleResetBtn.found)
+    ) {
+      emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层/媒体，自动重置清空（最小化时屏幕外静默执行）...`);
+      await withUnminimizedWindow(tab.id, async () => {
         await withBriefTabActivation(tab.id, async () => {
           const resetBtn = await sendToContentWithInject(tab.id, {
             type: "step_find_element_rect",
@@ -2758,38 +2755,40 @@ async function handleSplitLayers(msg) {
             }
           }
         });
+      });
 
-        // 等待清空完成，若未清空则 reload 兜底
-        let cleared = false;
-        for (let i = 0; i < 8; i++) {
-          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-          if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
-            cleared = true;
-            break;
-          }
-          await swSleep(700);
+      // 等待清空完成，若未清空则 reload 兜底
+      let cleared = false;
+      for (let i = 0; i < 8; i++) {
+        const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+        if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
+          cleared = true;
+          break;
         }
-        if (!cleared) {
-          emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
-          await chrome.tabs.reload(tab.id);
-          await waitForTabComplete(tab.id);
-          for (let i = 0; i < 15; i++) {
-            await swSleep(1000);
-            const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
-            if (c && c.found && c.data && c.data.hasFileInput) break;
-          }
+        await swSleep(700);
+      }
+      if (!cleared) {
+        emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
+        await chrome.tabs.reload(tab.id);
+        await waitForTabComplete(tab.id);
+        for (let i = 0; i < 15; i++) {
+          await swSleep(1000);
+          const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+          if (c && c.found && c.data && c.data.hasFileInput) break;
         }
       }
     }
 
-    // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（并短暂激活 2.5s 防止 Chrome 后台节流 Preparing image！）
+    // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结在 Analyzing image dimensions）
     emitProgress(reqId, `Flow Image Extract (#${tab.id}) 注入待拆分图片并启动 Nano Banana 3 分图层...`);
     let injectRes = null;
-    await withBriefTabActivation(tab.id, async () => {
-      injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
-      if (injectRes && injectRes.ok) {
-        await swSleep(2500);
-      }
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
+        if (injectRes && injectRes.ok) {
+          await swSleep(3000);
+        }
+      });
     });
     if (!injectRes || !injectRes.ok) {
       throw new Error((injectRes && injectRes.error) || "注入图片到 Image Extract 失败");
@@ -2844,10 +2843,12 @@ async function handleSplitLayers(msg) {
             lastProgressText = shortMsg;
             emitProgress(reqId, `Flow 分图层进度: ${shortMsg}`);
           }
-          // 若仍在前端 Canvas 预处理阶段（Preparing image），短暂激活 1.5s 打破 Chrome 后台标签节流
+          // 若仍在前端 Canvas 预处理阶段（Preparing image / Analyzing image），最小化时经屏幕外隐身唤醒 2s 打破帧冻结
           if (/Preparing image|Analyzing image/i.test(shortMsg)) {
-            await withBriefTabActivation(tab.id, async () => {
-              await swSleep(1500);
+            await withUnminimizedWindow(tab.id, async () => {
+              await withBriefTabActivation(tab.id, async () => {
+                await swSleep(2000);
+              });
             });
           }
         }
