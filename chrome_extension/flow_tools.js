@@ -185,55 +185,115 @@ async function ensureFlowToolTab(reqId, toolKey, displayName, detectRegexStr) {
     emitProgress(reqId, `正在打开已绑定的 Flow 工具「${displayName}」...`);
     const tab = await createFreshFlowTab(`${cachedUrl}?mode=APP`);
     busyTabIds.add(tab.id);
-    if (await waitToolReady(tab.id, 18)) return tab;
+    if (await waitToolReady(tab.id, 6)) return tab;
+    // 最小化/后台标签页防沙箱加载节流：短唤醒 1 次再继续等
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        await swSleep(1200);
+      });
+    }, 10).catch(() => {});
+    if (await waitToolReady(tab.id, 14)) return tab;
     busyTabIds.delete(tab.id);
+    try {
+      await chrome.tabs.remove(tab.id);
+    } catch (_) {}
   }
 
-  // 3. 首次自动发现：打开任意项目的 /tools 工具市场并滚屏点击卡片
+  // 3. 首次自动发现：打开任意项目的 /tools 工具市场并滚屏点击卡片（全程支持 Chrome 最小化屏幕外唤醒）
   emitProgress(reqId, `首次在 Flow 工具库定位「${displayName}」...`);
   let projBase = await findAnyFlowProjectBaseUrl();
   let tab = null;
   if (projBase) {
     tab = await createFreshFlowTab(`${projBase}/tools`);
-    await swSleep(3500);
+    busyTabIds.add(tab.id);
+    await swSleep(3000);
   } else {
-    // 若从未建过项目，从首页点「Layers and SVGs in Flow Tools」进入默认项目再进 /tools
+    // 若从未建过项目，从首页优先进入已有项目或新建项目后再进 /tools
     tab = await createFreshFlowTab(FLOW_HOME_URL);
+    busyTabIds.add(tab.id);
     await swSleep(2500);
-    await withBriefTabActivation(tab.id, async () => {
-      const b = await sendToContentWithInject(tab.id, {
-        type: "step_find_element_rect",
-        textRegex: "Layers and SVGs|Flow Tools",
-      }).catch(() => null);
-      if (b && b.found && b.rect) {
-        await cdpTrustedClick(tab.id, b.rect.cx, b.rect.cy);
-        await swSleep(3500);
-      }
-    });
-    const ft = await chrome.tabs.get(tab.id);
-    projBase = normalizeFlowProjectUrl(ft.url || "");
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        await swSleep(500);
+        const entrySpecs = [
+          { selector: 'a[href*="/project/"]', textRegex: null },
+          { selector: null, textRegex: "新项目|新建项目|New project|制作图片|Create image|Layers and SVGs|Flow Tools|工具" },
+        ];
+        for (const spec of entrySpecs) {
+          const b = await sendToContentWithInject(tab.id, {
+            type: "step_find_element_rect",
+            selector: spec.selector || undefined,
+            textRegex: spec.textRegex || undefined,
+          }).catch(() => null);
+          if (b && b.found && b.rect) {
+            await cdpTrustedClick(tab.id, b.rect.cx, b.rect.cy);
+            await swSleep(3500);
+            const ft = await chrome.tabs.get(tab.id).catch(() => null);
+            const foundProj = normalizeFlowProjectUrl((ft && ft.url) || "");
+            if (foundProj) {
+              projBase = foundProj;
+              break;
+            }
+          }
+        }
+      });
+    }, 22);
+    const ft = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!projBase) projBase = normalizeFlowProjectUrl((ft && ft.url) || "");
     if (!projBase) {
+      busyTabIds.delete(tab.id);
+      try { await chrome.tabs.remove(tab.id); } catch (_) {}
       throw new Error(`未能定位 Flow 项目以打开「${displayName}」，请先在 Flow 中打开任意项目。`);
     }
     await chrome.tabs.update(tab.id, { url: `${projBase}/tools` });
     await waitForTabComplete(tab.id);
-    await swSleep(3000);
+    await swSleep(2500);
   }
 
-  await withBriefTabActivation(tab.id, async () => {
-    await swSleep(500);
-    const card = await sendToContentWithInject(tab.id, {
-      type: "step_find_element_rect",
-      textRegex: displayName,
-    }).catch(() => null);
-    if (!card || !card.found || !card.rect) {
+  for (let round = 0; round < 3; round++) {
+    const cur = await chrome.tabs.get(tab.id).catch(() => null);
+    if (cur && isFlowToolUrl(cur.url || "")) break;
+    let foundCard = false;
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        await swSleep(450);
+        const card = await sendToContentWithInject(tab.id, {
+          type: "step_find_element_rect",
+          textRegex: displayName,
+        }).catch(() => null);
+        if (card && card.found && card.rect) {
+          foundCard = true;
+          await cdpTrustedClick(tab.id, card.rect.cx, card.rect.cy);
+          await swSleep(2500);
+        }
+      });
+    }, 18);
+    if (!foundCard && round === 2) {
+      busyTabIds.delete(tab.id);
+      try { await chrome.tabs.remove(tab.id); } catch (_) {}
       throw new Error(`在 Flow /tools 页面未找到工具卡片「${displayName}」`);
     }
-    await cdpTrustedClick(tab.id, card.rect.cx, card.rect.cy);
-    await swSleep(4000);
-  });
+    for (let w = 0; w < 3; w++) {
+      const fresh = await chrome.tabs.get(tab.id).catch(() => null);
+      if (fresh && isFlowToolUrl(fresh.url || "")) break;
+      await swSleep(1000);
+    }
+  }
 
-  if (await waitToolReady(tab.id, 20)) {
+  if (await waitToolReady(tab.id, 8)) {
+    const fresh = await chrome.tabs.get(tab.id);
+    if (isFlowToolUrl(fresh.url || "")) {
+      toolUrlMap[toolKey] = normalizeFlowToolUrl(fresh.url);
+      await persistToolUrlMap();
+    }
+    return fresh;
+  }
+  await withUnminimizedWindow(tab.id, async () => {
+    await withBriefTabActivation(tab.id, async () => {
+      await swSleep(1200);
+    });
+  }, 10).catch(() => {});
+  if (await waitToolReady(tab.id, 14)) {
     const fresh = await chrome.tabs.get(tab.id);
     if (isFlowToolUrl(fresh.url || "")) {
       toolUrlMap[toolKey] = normalizeFlowToolUrl(fresh.url);
@@ -242,6 +302,8 @@ async function ensureFlowToolTab(reqId, toolKey, displayName, detectRegexStr) {
     return fresh;
   }
 
+  busyTabIds.delete(tab.id);
+  try { await chrome.tabs.remove(tab.id); } catch (_) {}
   throw new Error(`打开 Flow 工具「${displayName}」超时，请检查该标签页是否正常加载。`);
 }
 
@@ -270,58 +332,61 @@ async function uploadLocalImageViaFlowMediaModal(tabId, reqId, openModalInAppFn,
     throw new Error("未检测到 Flow 外层「选择媒体 / 上传媒体」弹窗");
   }
 
-  // 3. CDP 真实点击「上传媒体」并拦截系统文件选择器注入本地图片
+  // 3. CDP 真实点击「上传媒体」并拦截系统文件选择器注入本地图片（包裹屏幕外唤醒，防止最小化下坐标偏移）
   emitProgress(reqId, `通过 Flow 媒体库上传本地图片...`);
   let uploadOk = false;
-  await withBriefTabActivation(tabId, async () => {
-    const freshBtn = await sendToContentWithInject(tabId, {
-      type: "step_find_element_rect",
-      textRegex: "上传媒体|Upload media|Upload",
-      selector: 'button, [role="button"]',
-    }).catch(() => uploadBtn);
-    const r = (freshBtn && freshBtn.rect) || uploadBtn.rect;
-    const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, localImagePath);
-    if (cdpRes && cdpRes.ok) {
-      uploadOk = true;
-    }
-    await swSleep(3500);
-
-    // 4. 等待「添加媒体 / Add media」变为可点击并点击确认；若第 2 轮弹窗仍未关（新图未自动勾选），自动点选首项媒体再确认！
-    const baseName = String(localImagePath || "").split(/[\\/]/).pop() || "";
-    const escBase = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    let clickedMediaItem = false;
-    for (let retry = 0; retry < 16; retry++) {
-      if (retry >= 2 && !clickedMediaItem) {
-        const pick = await sendToContentWithInject(tabId, {
-          type: "step_find_element_rect",
-          textRegex: escBase ? `${escBase}|^\\s*未命名\\s*$` : "^\\s*未命名\\s*$",
-          selector: 'button, [role="button"], [role="option"]',
-        }).catch(() => null);
-        if (pick && pick.found && pick.rect) {
-          await cdpTrustedClick(tabId, pick.rect.cx, pick.rect.cy).catch(() => {});
-          clickedMediaItem = true;
-          await swSleep(800);
-        }
-      }
-      const addBtn = await sendToContentWithInject(tabId, {
+  await withUnminimizedWindow(tabId, async () => {
+    await withBriefTabActivation(tabId, async () => {
+      await swSleep(300);
+      const freshBtn = await sendToContentWithInject(tabId, {
         type: "step_find_element_rect",
-        textRegex: "^\\s*(添加媒体|Add media|Add)\\s*$",
-        selector: "button",
-      }).catch(() => null);
-      if (addBtn && addBtn.found && addBtn.rect) {
-        await cdpTrustedClick(tabId, addBtn.rect.cx, addBtn.rect.cy);
-        await swSleep(1200);
-        // 检查弹窗是否已关闭
-        const stillOpen = await sendToContentWithInject(tabId, {
+        textRegex: "上传媒体|Upload media|Upload",
+        selector: 'button, [role="button"]',
+      }).catch(() => uploadBtn);
+      const r = (freshBtn && freshBtn.rect) || uploadBtn.rect;
+      const cdpRes = await cdpTrustedClickAndUploadFile(tabId, r.cx, r.cy, localImagePath);
+      if (cdpRes && cdpRes.ok) {
+        uploadOk = true;
+      }
+      await swSleep(3500);
+
+      // 4. 等待「添加媒体 / Add media」变为可点击并点击确认；若第 2 轮弹窗仍未关（新图未自动勾选），自动点选首项媒体再确认！
+      const baseName = String(localImagePath || "").split(/[\\/]/).pop() || "";
+      const escBase = baseName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let clickedMediaItem = false;
+      for (let retry = 0; retry < 16; retry++) {
+        if (retry >= 2 && !clickedMediaItem) {
+          const pick = await sendToContentWithInject(tabId, {
+            type: "step_find_element_rect",
+            textRegex: escBase ? `${escBase}|^\\s*未命名\\s*$` : "^\\s*未命名\\s*$",
+            selector: 'button, [role="button"], [role="option"]',
+          }).catch(() => null);
+          if (pick && pick.found && pick.rect) {
+            await cdpTrustedClick(tabId, pick.rect.cx, pick.rect.cy).catch(() => {});
+            clickedMediaItem = true;
+            await swSleep(800);
+          }
+        }
+        const addBtn = await sendToContentWithInject(tabId, {
           type: "step_find_element_rect",
-          textRegex: "^\\s*(添加媒体|Add media)\\s*$",
+          textRegex: "^\\s*(添加媒体|Add media|Add)\\s*$",
           selector: "button",
         }).catch(() => null);
-        if (!stillOpen || !stillOpen.found) break;
+        if (addBtn && addBtn.found && addBtn.rect) {
+          await cdpTrustedClick(tabId, addBtn.rect.cx, addBtn.rect.cy);
+          await swSleep(1200);
+          // 检查弹窗是否已关闭
+          const stillOpen = await sendToContentWithInject(tabId, {
+            type: "step_find_element_rect",
+            textRegex: "^\\s*(添加媒体|Add media)\\s*$",
+            selector: "button",
+          }).catch(() => null);
+          if (!stillOpen || !stillOpen.found) break;
+        }
+        await swSleep(800);
       }
-      await swSleep(800);
-    }
-  });
+    });
+  }, 30);
 
   if (!uploadOk) {
     throw new Error("Flow 媒体库文件选择器拦截上传失败");
@@ -1227,16 +1292,18 @@ async function handleMaskMagic(msg) {
     ).catch(() => null);
     const effectivePoints = (snappedRes && snappedRes.found && Array.isArray(snappedRes.value)) ? snappedRes.value : selectPoints;
 
-    await withBriefTabActivation(tab.id, async () => {
-      for (const pt of effectivePoints) {
-        const nx = Math.max(0.02, Math.min(0.98, Number(pt[0]) || 0.5));
-        const ny = Math.max(0.02, Math.min(0.98, Number(pt[1]) || 0.5));
-        const absX = Math.round(ifrOffset.x + canvasInfo.rect.x + canvasInfo.rect.w * nx);
-        const absY = Math.round(ifrOffset.y + canvasInfo.rect.y + canvasInfo.rect.h * ny);
-        await cdpTrustedClick(tab.id, absX, absY);
-        await swSleep(2200);
-      }
-    });
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        for (const pt of effectivePoints) {
+          const nx = Math.max(0.02, Math.min(0.98, Number(pt[0]) || 0.5));
+          const ny = Math.max(0.02, Math.min(0.98, Number(pt[1]) || 0.5));
+          const absX = Math.round(ifrOffset.x + canvasInfo.rect.x + canvasInfo.rect.w * nx);
+          const absY = Math.round(ifrOffset.y + canvasInfo.rect.y + canvasInfo.rect.h * ny);
+          await cdpTrustedClick(tab.id, absX, absY);
+          await swSleep(2200);
+        }
+      });
+    }, 25);
 
     // 5. 等待 ENTER COMMAND... 输入框出现，填写局部重绘指令并点 GO
     let submitted = false;

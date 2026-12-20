@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.14";
+const EXT_VERSION = "1.1.15";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -465,6 +465,7 @@ let activationQueueTail = Promise.resolve();
 let activationPendingCount = 0;
 const savedOrigActiveTabByWindow = new Map();
 const minimizedWindowRestoreDepth = new Map(); // windowId -> nested depth
+const win32WakeDepthByWindow = new Map(); // windowId -> nested Win32 offscreen wake depth
 
 async function callWin32WindowApi(action, extra = {}) {
   try {
@@ -480,42 +481,60 @@ async function callWin32WindowApi(action, extra = {}) {
   }
 }
 
-async function withUnminimizedWindow(tabId, fn) {
+async function withUnminimizedWindow(tabId, fn, maxHoldSeconds = 18) {
   let windowId = null;
   let restoredHere = false;
   let win32Token = null;
+  let trackedWin32Depth = false;
   try {
     const tab = await chrome.tabs.get(tabId);
     windowId = tab.windowId;
-    const win = await chrome.windows.get(windowId);
-    if (win && win.state === "minimized") {
-      // 优先走本机 Win32 屏幕外隐身唤醒（0 闪屏、绝不把浏览器弹到桌面上！）
-      const w32 = await callWin32WindowApi("wake_offscreen", {
-        titleHint: tab.title || "Chrome",
-        maxHoldSeconds: 12,
-      });
-      if (w32 && w32.ok && w32.woken && w32.token) {
-        win32Token = w32.token;
-        await swSleep(300);
-      } else if (!w32 || !w32.supported) {
-        // 仅在非 Windows 或老版本服务端不支持 Win32 隐身接口时，回退常规 chrome.windows.update
-        const prevDepth = minimizedWindowRestoreDepth.get(windowId) || 0;
-        minimizedWindowRestoreDepth.set(windowId, prevDepth + 1);
-        restoredHere = true;
-        if (prevDepth === 0) {
-          await chrome.windows.update(windowId, { state: "normal", focused: false });
+    const prevWin32Depth = win32WakeDepthByWindow.get(windowId) || 0;
+    if (prevWin32Depth > 0) {
+      // 外层已通过 Win32 屏幕外隐身唤醒，内层直接复用不重复唤醒/不提前还原
+      win32WakeDepthByWindow.set(windowId, prevWin32Depth + 1);
+      trackedWin32Depth = true;
+    } else {
+      const win = await chrome.windows.get(windowId);
+      if (win && win.state === "minimized") {
+        // 优先走本机 Win32 屏幕外隐身唤醒（0 闪屏、绝不把浏览器弹到桌面上！）
+        const w32 = await callWin32WindowApi("wake_offscreen", {
+          titleHint: tab.title || "Chrome",
+          maxHoldSeconds: Math.max(8, Math.min(Number(maxHoldSeconds) || 18, 45)),
+        });
+        if (w32 && w32.ok && w32.woken && w32.token) {
+          win32Token = w32.token;
+          win32WakeDepthByWindow.set(windowId, 1);
+          trackedWin32Depth = true;
           await swSleep(350);
+        } else if (!w32 || !w32.supported) {
+          // 仅在非 Windows 或老版本服务端不支持 Win32 隐身接口时，回退常规 chrome.windows.update
+          const prevDepth = minimizedWindowRestoreDepth.get(windowId) || 0;
+          minimizedWindowRestoreDepth.set(windowId, prevDepth + 1);
+          restoredHere = true;
+          if (prevDepth === 0) {
+            await chrome.windows.update(windowId, { state: "normal", focused: false });
+            await swSleep(350);
+          }
         }
+      } else if (minimizedWindowRestoreDepth.has(windowId)) {
+        minimizedWindowRestoreDepth.set(windowId, (minimizedWindowRestoreDepth.get(windowId) || 0) + 1);
+        restoredHere = true;
       }
-    } else if (minimizedWindowRestoreDepth.has(windowId)) {
-      minimizedWindowRestoreDepth.set(windowId, (minimizedWindowRestoreDepth.get(windowId) || 0) + 1);
-      restoredHere = true;
     }
   } catch (_) {}
 
   try {
     return await fn();
   } finally {
+    if (trackedWin32Depth && typeof windowId === "number") {
+      const nextW32 = Math.max(0, (win32WakeDepthByWindow.get(windowId) || 1) - 1);
+      if (nextW32 === 0) {
+        win32WakeDepthByWindow.delete(windowId);
+      } else {
+        win32WakeDepthByWindow.set(windowId, nextW32);
+      }
+    }
     if (win32Token) {
       await callWin32WindowApi("restore", { token: win32Token }).catch(() => {});
     }
@@ -2634,70 +2653,167 @@ async function ensureImageExtractTab(reqId) {
     emitProgress(reqId, "已有 Image Extract 标签页正忙，正在新开独立并行拆图标签页...");
     const tab = await createFreshFlowTab(`${imageExtractToolUrl}?mode=APP`);
     busyTabIds.add(tab.id);
+    let nudgedSandbox = false;
     for (let i = 0; i < 24; i++) {
       await swSleep(1000);
       const chk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
       if (chk && chk.found) return tab;
+      // 最小化/后台标签页容易被 Chrome 节流沙箱 OOPIF 加载：第 4 秒隐身短唤醒 1 次以激活渲染
+      if (i === 4 && !nudgedSandbox) {
+        nudgedSandbox = true;
+        await withUnminimizedWindow(tab.id, async () => {
+          await withBriefTabActivation(tab.id, async () => {
+            await swSleep(1200);
+          });
+        }, 10).catch(() => {});
+      }
     }
-    // 校验失败说明缓存的 imageExtractToolUrl 已失效或误指向了其他工具，清理缓存并关闭该错页，回退自动重新发现
-    imageExtractToolUrl = null;
-    await persistSessionTabs();
+    // 校验失败：若 URL 已跳转离 /tool/ 或确认不属于 Image Extract，再清理缓存并关闭错页，回退自动重新发现
+    const curCheckTab = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!curCheckTab || !isFlowToolUrl(curCheckTab.url || "")) {
+      imageExtractToolUrl = null;
+      await persistSessionTabs();
+    }
     busyTabIds.delete(tab.id);
     try {
       await chrome.tabs.remove(tab.id);
     } catch (_) {}
   }
 
-  // 3. 首次自动发现：打开首页 -> 点击「Layers and SVGs in Flow Tools」 -> 点左侧「Image Extract」
+  // 3. 首次自动发现：优先直达任意项目的 /tools 工具市场（兼容中/英文界面与最小化窗口），无项目时再从首页兜底进项目
   emitProgress(reqId, "首次自动定位 Flow Image Extract 分图层入口...");
-  const tab = await createFreshFlowTab(FLOW_HOME_URL);
-  busyTabIds.add(tab.id);
-  await swSleep(2000);
-  await withBriefTabActivation(tab.id, async () => {
-    const banner = await sendToContentWithInject(tab.id, {
-      type: "step_find_element_rect",
-      textRegex: "Layers and SVGs|Layers & SVGs|Flow Tools",
-    }).catch(() => null);
-    if (banner && banner.found && banner.rect) {
-      await cdpTrustedClick(tab.id, banner.rect.cx, banner.rect.cy);
-      await swSleep(3500);
-    }
-    for (let retry = 0; retry < 8; retry++) {
-      const item = await sendToContentWithInject(tab.id, {
-        type: "step_find_element_rect",
-        textRegex: "Image Extract|图片提取",
-      }).catch(() => null);
-      if (item && item.found && item.rect) {
-        await cdpTrustedClick(tab.id, item.rect.cx, item.rect.cy);
-        await swSleep(3500);
-        break;
-      }
-      // 尝试展开工具列表
-      const expand = await sendToContentWithInject(tab.id, {
-        type: "step_find_element_rect",
-        selector: 'button[aria-label*="工具列表"], button[aria-label*="Tools"]',
-      }).catch(() => null);
-      if (expand && expand.found && expand.rect) {
-        await cdpTrustedClick(tab.id, expand.rect.cx, expand.rect.cy);
-      }
-      await swSleep(1200);
-    }
-  });
+  let projBase = typeof findAnyFlowProjectBaseUrl === "function" ? await findAnyFlowProjectBaseUrl() : null;
+  let tab = null;
+  let diagNote = "";
 
+  if (projBase) {
+    tab = await createFreshFlowTab(`${projBase}/tools`);
+    busyTabIds.add(tab.id);
+    await swSleep(2500);
+  } else {
+    tab = await createFreshFlowTab(FLOW_HOME_URL);
+    busyTabIds.add(tab.id);
+    await swSleep(2500);
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        await swSleep(500);
+        // 优先进入已有项目，或点击新项目 / 制作图片 / Flow Tools 入口
+        const entrySelectors = [
+          { selector: 'a[href*="/project/"]', textRegex: null },
+          { selector: null, textRegex: "新项目|新建项目|New project|制作图片|Create image|Layers and SVGs|Layers & SVGs|Flow Tools|工具" },
+        ];
+        for (const spec of entrySelectors) {
+          const el = await sendToContentWithInject(tab.id, {
+            type: "step_find_element_rect",
+            selector: spec.selector || undefined,
+            textRegex: spec.textRegex || undefined,
+          }).catch(() => null);
+          if (el && el.found && el.rect) {
+            await cdpTrustedClick(tab.id, el.rect.cx, el.rect.cy);
+            await swSleep(3500);
+            const ft = await chrome.tabs.get(tab.id).catch(() => null);
+            const foundProj = normalizeFlowProjectUrl((ft && ft.url) || "");
+            if (foundProj) {
+              projBase = foundProj;
+              break;
+            }
+          }
+        }
+      });
+    }, 22);
+
+    const ft = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!projBase) projBase = normalizeFlowProjectUrl((ft && ft.url) || "");
+    if (projBase && !isFlowToolUrl((ft && ft.url) || "")) {
+      await chrome.tabs.update(tab.id, { url: `${projBase}/tools` });
+      await waitForTabComplete(tab.id);
+      await swSleep(2500);
+    }
+  }
+
+  // 在 /tools 页面（或项目页）通过屏幕外隐身唤醒精确查找并点击 Image Extract（兼容首次点卡片挂载左侧栏、二次点击进 /tool/）
+  for (let round = 0; round < 4; round++) {
+    const cur = await chrome.tabs.get(tab.id).catch(() => null);
+    if (!cur) break;
+    if (isFlowToolUrl(cur.url || "")) break;
+
+    let clickedThisRound = false;
+    await withUnminimizedWindow(tab.id, async () => {
+      await withBriefTabActivation(tab.id, async () => {
+        await swSleep(450);
+        // 先找左侧栏直接链接，再找主区工具卡片（img[alt="Image Extract"] 或可点击元素）
+        const targets = [
+          { selector: 'a[href*="/tool/"], nav a, aside a', textRegex: "Image Extract|图片提取" },
+          { selector: 'img[alt*="Image Extract" i], button, a, [role="button"], img', textRegex: "Image Extract|图片提取" },
+        ];
+        for (const tSpec of targets) {
+          const item = await sendToContentWithInject(tab.id, {
+            type: "step_find_element_rect",
+            selector: tSpec.selector,
+            textRegex: tSpec.textRegex,
+          }).catch(() => null);
+          if (item && item.found && item.rect) {
+            diagNote = `round${round + 1}:click(${item.matchedText || "Image Extract"})`;
+            await cdpTrustedClick(tab.id, item.rect.cx, item.rect.cy);
+            clickedThisRound = true;
+            await swSleep(2200);
+            break;
+          }
+        }
+        if (!clickedThisRound) {
+          // 若当前未在 /tools 或工具列表折叠，尝试点击左侧「工具」入口或展开按钮
+          const expand = await sendToContentWithInject(tab.id, {
+            type: "step_find_element_rect",
+            selector: 'a[href*="/tools"], button[aria-label*="工具列表"], button[aria-label*="Tools"]',
+            textRegex: null,
+          }).catch(() => null);
+          if (expand && expand.found && expand.rect) {
+            diagNote = `round${round + 1}:expand_tools`;
+            await cdpTrustedClick(tab.id, expand.rect.cx, expand.rect.cy);
+            await swSleep(2000);
+          }
+        }
+      });
+    }, 18);
+
+    // 点击后最多等待 4 秒观察 URL 是否跳转到 /tool/<uuid>
+    for (let w = 0; w < 4; w++) {
+      const fresh = await chrome.tabs.get(tab.id).catch(() => null);
+      if (fresh && isFlowToolUrl(fresh.url || "")) break;
+      await swSleep(1000);
+    }
+  }
+
+  let nudgedDiscoverSandbox = false;
   for (let i = 0; i < 20; i++) {
-    const fresh = await chrome.tabs.get(tab.id);
-    if (isFlowToolUrl(fresh.url || "")) {
+    const fresh = await chrome.tabs.get(tab.id).catch(() => null);
+    if (fresh && isFlowToolUrl(fresh.url || "")) {
       const chk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
       if (chk && chk.found) {
         imageExtractToolUrl = normalizeFlowToolUrl(fresh.url);
         await persistSessionTabs();
         return fresh;
       }
+      if (i === 4 && !nudgedDiscoverSandbox) {
+        nudgedDiscoverSandbox = true;
+        await withUnminimizedWindow(tab.id, async () => {
+          await withBriefTabActivation(tab.id, async () => {
+            await swSleep(1200);
+          });
+        }, 10).catch(() => {});
+      }
     }
     await swSleep(1000);
   }
+  const failTab = await chrome.tabs.get(tab.id).catch(() => null);
+  const failUrl = (failTab && failTab.url) || "unknown";
   busyTabIds.delete(tab.id);
-  throw new Error("未能自动进入 Flow Image Extract 分图层工具页，请确认当前账号已开启 Flow Tools 权限。");
+  try {
+    await chrome.tabs.remove(tab.id);
+  } catch (_) {}
+  throw new Error(
+    `未能自动进入 Flow Image Extract 分图层工具页（当前页: ${failUrl}${diagNote ? `, 轨迹: ${diagNote}` : ""}），请确认当前账号已登录且已开启 Flow Tools 权限。`
+  );
 }
 
 async function handleSplitLayers(msg) {
