@@ -3,11 +3,12 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.17";
+const EXT_VERSION = "1.1.18";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
 const IDLE_TAB_TTL_MS = 10 * 60 * 1000;
+const SPLIT_SUBMIT_MIN_INTERVAL_MS = 4000;
 
 let ws = null;
 let reconnectTimer = null;
@@ -17,6 +18,7 @@ let currentPort = DEFAULT_PORT;
 let activeTaskCount = 0;
 let lastLogs = [];
 let lastTabCreateAt = 0;
+let lastSplitSubmitAt = 0;
 let pruneRunning = false;
 let imageExtractToolUrl = null;
 
@@ -2989,6 +2991,17 @@ async function handleSplitLayers(msg) {
         );
       }
 
+      // 1.8 多对话并发防风控错峰节流：任意两路拆图提交之间自动错开 >= 4s，避免同毫秒齐射触发 reCAPTCHA 异常活动
+      {
+        const nowTs = Date.now();
+        const staggerWait = Math.max(0, SPLIT_SUBMIT_MIN_INTERVAL_MS - (nowTs - lastSplitSubmitAt));
+        lastSplitSubmitAt = nowTs + staggerWait;
+        if (staggerWait > 0) {
+          emitProgress(reqId, `多路并发防风控错峰等待 ${(staggerWait / 1000).toFixed(1)}s 后提交 (#${tab.id})...`);
+          await swSleep(staggerWait);
+        }
+      }
+
       // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结）
       emitProgress(
         reqId,
@@ -3036,14 +3049,26 @@ async function handleSplitLayers(msg) {
           const d = st.data;
           if (d.isError && (sawWorking || Date.now() - uploadStartedAt >= 3500)) {
             const snippet = d.lastSliceError || d.bodyTextSnippet || "";
+            const isUnusual = /异常活动|unusual activity/i.test(snippet);
             const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(snippet);
+            if (isUnusual) {
+              // 该页签 reCAPTCHA 会话已被标脏，立即销毁防止后续任务继续复用连环撞风控！
+              const dirtyTabId = tab.id;
+              busyTabIds.delete(dirtyTabId);
+              reservedTabIds.delete(dirtyTabId);
+              tab = null;
+              try {
+                await chrome.tabs.remove(dirtyTabId);
+                pushLog(`检测到异常活动风控，已自动销毁脏拆图页 #${dirtyTabId}`);
+              } catch (_) {}
+            }
             await deliverResult({
               type: "result",
               requestId: reqId,
               ok: false,
               rateLimited: isRl,
               cooldownSeconds: isRl ? 300 : 0,
-              tabId: tab.id,
+              tabId: tab ? tab.id : null,
               error: `Flow Image Extract 报错: ${snippet || "未知错误"}`,
             });
             return;
@@ -3079,14 +3104,24 @@ async function handleSplitLayers(msg) {
             returnedToEmptyCount += 1;
             if (returnedToEmptyCount >= 2) {
               const errHint = d.lastSliceError || "服务端拆分中断并退回初始页（通常为配额限额或风控拦截）";
+              const isUnusual = /异常活动|unusual activity/i.test(errHint);
               const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(errHint);
+              if (isUnusual && tab) {
+                const dirtyTabId = tab.id;
+                busyTabIds.delete(dirtyTabId);
+                reservedTabIds.delete(dirtyTabId);
+                tab = null;
+                try {
+                  await chrome.tabs.remove(dirtyTabId);
+                } catch (_) {}
+              }
               await deliverResult({
                 type: "result",
                 requestId: reqId,
                 ok: false,
                 rateLimited: isRl,
                 cooldownSeconds: isRl ? 300 : 0,
-                tabId: tab.id,
+                tabId: tab ? tab.id : null,
                 error: `Flow Image Extract 拆分中断: ${errHint}`,
               });
               return;
