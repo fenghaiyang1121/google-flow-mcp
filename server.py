@@ -46,7 +46,7 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.2.6"
+SERVER_VERSION = "1.2.7"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
 MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "10")))
@@ -54,6 +54,21 @@ SPLIT_MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_SPLIT_MAX_CONCURR
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MB
 DEFAULT_RATE_LIMIT_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_COOLDOWN_SECONDS", "180"))
 DAILY_QUOTA_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_DAILY_QUOTA_COOLDOWN", "600"))
+CUSTOM_EXTRACT_TOOL_URL_FILE = Path(__file__).resolve().parent / "custom_extract_tool_url.txt"
+
+
+def _resolve_default_extract_tool_url() -> str | None:
+    env_url = os.environ.get("GOOGLE_FLOW_EXTRACT_TOOL_URL", "").strip()
+    if env_url.startswith("https://flow.google.com/"):
+        return env_url
+    try:
+        if CUSTOM_EXTRACT_TOOL_URL_FILE.is_file():
+            txt = CUSTOM_EXTRACT_TOOL_URL_FILE.read_text(encoding="utf-8").strip()
+            if txt.startswith("https://flow.google.com/"):
+                return txt
+    except Exception:
+        pass
+    return None
 
 LOG_DIR = Path(__file__).resolve().parent
 LOG_FILE = LOG_DIR / "flow_bridge.log"
@@ -1183,6 +1198,7 @@ async def _run_split_layers_and_save(
 
     manifest = {
         "sourceImage": payload.get("imagePath"),
+        "splitPrompt": payload.get("splitPrompt") or "",
         "canvasSize": {"width": canvas_w, "height": canvas_h},
         "layerCount": len(saved_layers),
         "toolUrl": result.get("toolUrl"),
@@ -1233,6 +1249,8 @@ async def _flow_split_job_runner(
 async def flow_split_layers(
     image_path: str,
     output_dir: str,
+    split_prompt: str | None = None,
+    tool_url: str | None = None,
     session_id: str | None = None,
     timeout_seconds: int = 180,
     ignore_cooldown: bool = False,
@@ -1244,6 +1262,9 @@ async def flow_split_layers(
     Args:
         image_path: 待拆分图片的本地绝对路径（PNG/JPG/WEBP）。
         output_dir: 拆分后各透明图层 PNG 与 layers_manifest.json 的保存目录（绝对路径，自动创建）。
+        split_prompt: 可选，自定义拆分指令（配合在 Flow 工具构建台改造后的增强版 Image Extract 使用，
+            可精确指定拆成哪几层与遮挡补全要求，1 次拆到位大幅省额度；留空则按默认自动拆分）。
+        tool_url: 可选，指定自定义 Flow Image Extract 工具页 URL（默认读取环境变量 GOOGLE_FLOW_EXTRACT_TOOL_URL 或本地 custom_extract_tool_url.txt）。
         session_id: 可选，会话 ID（留空时自动分配独立并发槽位，支持最多 5 路真并行同时拆图互不干扰）。
         timeout_seconds: 最大等待拆分秒数（默认 180）。
         ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
@@ -1260,10 +1281,13 @@ async def flow_split_layers(
         session_id.strip() if session_id and session_id.strip() else f"flow_split_{uuid.uuid4().hex[:8]}"
     )
     tsec = max(45, min(int(timeout_seconds), 480))
+    effective_tool_url = (tool_url or "").strip() or _resolve_default_extract_tool_url()
 
     payload: dict[str, Any] = {
         "type": "split_layers",
         "imagePath": str(src_path),
+        "splitPrompt": (split_prompt or "").strip(),
+        "toolUrl": effective_tool_url,
         "sessionId": effective_session_id,
         "timeoutSeconds": tsec,
         "ignoreCooldown": bool(ignore_cooldown),

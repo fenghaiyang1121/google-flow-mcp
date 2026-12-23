@@ -8,6 +8,7 @@ venv/
 
 # Runtime logs & local outputs
 *.log
+custom_extract_tool_url.txt
 *.png
 *.jpg
 *.jpeg

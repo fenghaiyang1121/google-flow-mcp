@@ -99,13 +99,15 @@ pip install -r requirements.txt
 
 ---
 
-### 2. `flow_split_layers` — `Image Extract` 一键拆透明图层（支持 5 路并行）
+### 2. `flow_split_layers` — `Image Extract` 一键拆透明图层（支持 5 路并行 + 自定义拆分指令）
 调用 Flow 内置 Nano Banana 3 的 **`Image Extract`** 小程序：把任意一张平面图（**UI 效果图、角色立绘、场景原画**）自动拆分为多个独立透明背景（RGBA）PNG 图层，**AI 自动补全被前景遮挡的区域**，并输出带精确像素坐标 `(x, y, width, height, zOrder)` 的 `layers_manifest.json`！
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | :--- | :--- | :---: | :--- | :--- |
 | `image_path` | `string` | ✅ | - | 待拆分图片的本地绝对路径（PNG/JPG/WEBP） |
 | `output_dir` | `string` | ✅ | - | 输出目录绝对路径（自动创建，输出 `00_background.png`、`01_layer_1.png` ... 与 `layers_manifest.json`） |
+| `split_prompt` | `string` | ❌ | `None` | **进阶：自定义拆分指令**（需配合下方 1 分钟 Flow 工具构建台改造，可明确指定拆成哪几层、是否擦净空底框等，1 次到位大幅省额度；留空则按默认自动拆分） |
+| `tool_url` | `string` | ❌ | 自动读取 | 可选，指定自定义增强版 `Image Extract` 的工具页 URL（默认读取 `GOOGLE_FLOW_EXTRACT_TOOL_URL` 或本地 `custom_extract_tool_url.txt`） |
 | `session_id` | `string` | ❌ | 自动分配 | **留空即可开启最高 5 路真并行拆图**（每路独占独立工具页不撞车） |
 | `timeout_seconds` | `integer` | ❌ | `180` | 最大等待秒数 |
 
@@ -120,6 +122,29 @@ pip install -r requirements.txt
   ]
 }
 ```
+
+#### 进阶玩法：1 分钟用 Flow 工具构建台解锁「自定义拆分指令 (`split_prompt`)」
+
+> **为什么推荐改一下？**
+> Google Flow 底层拆层接口 `Flow.generate.imageLayers({ mediaId, prompt })` **原生就支持自定义 `prompt` 参数**，但官方原版 `Image Extract` 前端在首次整图拆分时默认传了 `undefined`（盲拆），导致复杂 UI 或角色经常要连拆 2~3 轮浪费配额。
+> 只要用 Flow 自带的「工具构建台」花 1 分钟给它加上一个输入框，就能让 `flow_split_layers(split_prompt=...)` **按需 1 次精准拆出你指定的图层**（实测可把整页游戏 UI 一次精准拆为：全屏补全背景 / 顶底 HUD / 无字空弹窗底框 / 内部卡片 / 底部按钮 5 层！）。
+
+**操作步骤（4 步搞定）：**
+
+1. **打开官方工具并进入构建台**：在 Chrome 打开 Google Flow 任意项目 → 左侧 **工具 (Tools)** → 打开 **`Image Extract`** → 点击页面顶部的 **「修改 / Edit」** 进入右侧工具构建台；
+2. **发送改造指令给构建台**：把下面这段提示词直接发给右侧构建台助手，等它自动编译完成：
+   ```text
+   请为 Image Extract 增加“自定义拆分指令”功能：
+   1. 在开始上传图片的初始弹窗中新增一个“指定拆分方式（可选）”多行文本框（textarea，id="splitPromptInput"）；
+   2. 在调用 Flow.generate.imageLayers({ mediaId, prompt }) 进行初始整图拆分时，如果用户输入了内容，就将该文本作为 prompt 参数传入；留空则保持原有默认自动拆分行为。
+   3. 不要改变原有的 #fileInput 文件上传入口与最终图层展示 DOM 结构（.fl-plane-content）。
+   ```
+3. **保存并复制专属工具链接**：改造完成后点击页面右上角 **「完成 / Done」**，复制浏览器地址栏里形如 `https://flow.google.com/project/<project_id>/tool/<tool_id>` 的链接（去掉 `?mode=...` 参数）；
+4. **绑定到本 MCP（二选一，均自动生效）**：
+   - **方式 A（环境变量）**：在 `mcp_config.json` 的 `env` 中配置 `"GOOGLE_FLOW_EXTRACT_TOOL_URL": "https://flow.google.com/project/.../tool/..."`；
+   - **方式 B（本地文件）**：在 `server.py` 同目录新建 `custom_extract_tool_url.txt`（已加入 `.gitignore` 不会泄露），里面只写这一行 URL 即可！
+
+> 扩展 `v1.1.17+` 会在每次拆图前自动同步填入本次 `split_prompt`（未传则自动清空输入框防串指令），并永久保护 `?mode=EDIT` 编辑页不被自动回收；不改造也完全兼容官方原版 `Image Extract`！
 
 ---
 
@@ -216,8 +241,10 @@ pip install -r requirements.txt
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `GOOGLE_FLOW_PORT` | `18924` | 本地 WebSocket / HTTP Bridge 监听端口 |
-| `GOOGLE_FLOW_MAX_CONCURRENCY` | `5` | 全局最大并发数（含并行拆图） |
-| `GOOGLE_FLOW_COOLDOWN_SECONDS` | `300` | 触发限流后的熔断冷却秒数 |
+| `GOOGLE_FLOW_MAX_CONCURRENCY` | `10` | 生图最大并发数（与拆图独立解耦） |
+| `GOOGLE_FLOW_SPLIT_MAX_CONCURRENCY` | `5` | `flow_split_layers` 图层拆分独立并发数 |
+| `GOOGLE_FLOW_EXTRACT_TOOL_URL` | `None` | 可选，自定义增强版 `Image Extract` 工具页 URL（解锁 `split_prompt` 按需拆图） |
+| `GOOGLE_FLOW_COOLDOWN_SECONDS` | `180` | 触发限流后的熔断冷却秒数 |
 | `GOOGLE_FLOW_TOOL_BUDGET` | `150` | 单次工具等待预算秒数（超出转后台 `pending`） |
 
 ---
