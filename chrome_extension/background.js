@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.15";
+const EXT_VERSION = "1.1.17";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -871,7 +871,8 @@ async function pruneIdleManagedTabs(maxKeep = MAX_OPEN_MANAGED_TABS, applyIdleTt
       let kept = 0;
       for (const t of groupTabs) {
         const isJustCreated = (Date.now() - (recentCreatedTabAt.get(t.id) || 0)) < 45000;
-        const protectedTab = t.active || busyTabIds.has(t.id) || reservedTabIds.has(t.id) || isJustCreated;
+        const isEditMode = /[?&]mode=EDIT\b/i.test(t.url || "");
+        const protectedTab = t.active || isEditMode || busyTabIds.has(t.id) || reservedTabIds.has(t.id) || isJustCreated;
         if (protectedTab || kept < keepCap) {
           kept += 1;
           continue;
@@ -2431,13 +2432,35 @@ const IMAGE_EXTRACT_STATE_JS = `(() => {
   const headText = bodyText.slice(0, 220);
   const workingText = /Preparing image|Analyzing image|Uploading image|Sending source|Extracting layers|Separating depth|Loading layers|Preparing layer/i.test(headText);
   const allPlanesLoaded = planes.length > 0 && planes.every((p) => p.naturalWidth > 0 && p.naturalHeight > 0);
+  if (!window.__flowToastHookInstalled) {
+    window.__flowToastHookInstalled = true;
+    window.__flowLastSliceError = "";
+    try {
+      const scanErr = () => {
+        const t = (document.body ? document.body.innerText : "").replace(/\\s+/g, " ");
+        const m = t.match(/Could not slice image:[^\\n]{0,180}|您已达到用量限额[^\\n]{0,80}|我们发现了一些异常活动[^\\n]{0,120}/i);
+        if (m) window.__flowLastSliceError = m[0].trim();
+      };
+      const obs = new MutationObserver(scanErr);
+      if (document.body) obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+    } catch (_) {}
+  }
+  const capturedErr = String(window.__flowLastSliceError || "").trim();
+  const hasCustomPromptInput = Boolean(
+    document.querySelector('#splitPromptInput') ||
+    document.querySelector('textarea[placeholder*="拆分"]') ||
+    document.querySelector('textarea[placeholder*="split" i]') ||
+    document.querySelector('textarea')
+  );
   return {
     hasFileInput,
     hasCancelBtn,
+    hasCustomPromptInput,
     isWorking: !allPlanesLoaded && (hasCancelBtn || workingText),
     isDone: allPlanesLoaded && !workingText,
-    isError: /failed to|error extracting|something went wrong|rate limit|too many requests|quota exceeded|out of credits|限流|额度/i.test(bodyText),
-    bodyTextSnippet: bodyText.slice(0, 400),
+    isError: Boolean(capturedErr) || /could not slice|failed to|error extracting|something went wrong|rate limit|too many requests|quota exceeded|out of credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(bodyText),
+    lastSliceError: capturedErr,
+    bodyTextSnippet: (capturedErr ? (capturedErr + " | ") : "") + bodyText.slice(0, 320),
     planeCount: planes.length,
     planes,
   };
@@ -2606,17 +2629,50 @@ async function injectFileIntoImageExtractOopif(tabId, imagePath) {
   });
 }
 
-async function ensureImageExtractTab(reqId) {
-  // 1. 优先复用已打开且空闲的 /tool/ 页面（通过同步 reservedTabIds 防止 5 路并发同时抢到同一页！）
+async function setSplitPromptInImageExtractOopif(tabId, splitPrompt) {
+  const val = String(splitPrompt || "").trim();
+  const js = `(() => {
+    const hasFile = Boolean(document.querySelector('input#fileInput[type="file"]'));
+    if (!hasFile) return null;
+    window.__flowLastSliceError = "";
+    const ta =
+      document.querySelector('#splitPromptInput') ||
+      document.querySelector('textarea[placeholder*="拆分"]') ||
+      document.querySelector('textarea[placeholder*="split" i]') ||
+      document.querySelector('textarea');
+    if (!ta) return { hasFileInput: true, found: false };
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(ta, ${JSON.stringify(val)});
+    else ta.value = ${JSON.stringify(val)};
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    return { hasFileInput: true, found: true, appliedLen: (ta.value || '').length };
+  })()`;
+  return await inspectImageExtractOopif(tabId, js);
+}
+
+async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCustomPrompt = false) {
+  const normPref = isFlowToolUrl(preferredToolUrl) ? normalizeFlowToolUrl(preferredToolUrl) : null;
+  if (normPref && normPref !== imageExtractToolUrl) {
+    imageExtractToolUrl = normPref;
+    await persistSessionTabs();
+  }
+
+  // 1. 优先复用已打开且空闲的 /tool/ 页面（跳过 ?mode=EDIT 编辑页；通过同步 reservedTabIds 防止 5 路并发撞车！）
   const allTabs = await chrome.tabs.query({ url: ["https://flow.google.com/*"] });
+  const isEditTab = (u) => /[?&]mode=EDIT\b/i.test(u || "");
+
   for (const t of allTabs) {
-    if (!isFlowToolUrl(t.url || "") || busyTabIds.has(t.id) || reservedTabIds.has(t.id)) continue;
+    if (!isFlowToolUrl(t.url || "") || isEditTab(t.url) || busyTabIds.has(t.id) || reservedTabIds.has(t.id)) continue;
     // 若已知 imageExtractToolUrl，优先只校验同工具 URL，避免误检查 Grid/Mask/Parallax 等其他工具页
     if (imageExtractToolUrl && normalizeFlowToolUrl(t.url) !== imageExtractToolUrl) continue;
     reservedTabIds.add(t.id);
     try {
       const chk = await inspectImageExtractOopif(t.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
       if (chk && chk.found) {
+        if (requireCustomPrompt && !(chk.data && chk.data.hasCustomPromptInput) && !normPref) {
+          continue;
+        }
         imageExtractToolUrl = normalizeFlowToolUrl(t.url);
         await persistSessionTabs();
         busyTabIds.add(t.id);
@@ -2628,23 +2684,34 @@ async function ensureImageExtractTab(reqId) {
     }
   }
 
-  // 兜底：若尚未缓存 imageExtractToolUrl，再扫描其他空闲 /tool/ 页识别 Image Extract
-  if (!imageExtractToolUrl) {
+  // 兜底：若尚未缓存 imageExtractToolUrl，或需要自定义拆分指令而原缓存页无输入框，扫描其他空闲 /tool/ 页（优先匹配带自定义输入框的定制版）
+  if (!imageExtractToolUrl || requireCustomPrompt) {
+    let fallbackTab = null;
     for (const t of allTabs) {
-      if (!isFlowToolUrl(t.url || "") || busyTabIds.has(t.id) || reservedTabIds.has(t.id)) continue;
+      if (!isFlowToolUrl(t.url || "") || isEditTab(t.url) || busyTabIds.has(t.id) || reservedTabIds.has(t.id)) continue;
       reservedTabIds.add(t.id);
       try {
         const chk = await inspectImageExtractOopif(t.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
         if (chk && chk.found) {
-          imageExtractToolUrl = normalizeFlowToolUrl(t.url);
-          await persistSessionTabs();
-          busyTabIds.add(t.id);
-          reservedTabIds.delete(t.id);
-          return t;
+          const hasCustom = Boolean(chk.data && chk.data.hasCustomPromptInput);
+          if (hasCustom || !requireCustomPrompt) {
+            imageExtractToolUrl = normalizeFlowToolUrl(t.url);
+            await persistSessionTabs();
+            busyTabIds.add(t.id);
+            reservedTabIds.delete(t.id);
+            return t;
+          }
+          if (!fallbackTab) fallbackTab = t;
         }
       } finally {
         reservedTabIds.delete(t.id);
       }
+    }
+    if (fallbackTab && !isFlowToolUrl(imageExtractToolUrl)) {
+      imageExtractToolUrl = normalizeFlowToolUrl(fallbackTab.url);
+      await persistSessionTabs();
+      busyTabIds.add(fallbackTab.id);
+      return fallbackTab;
     }
   }
 
@@ -2820,6 +2887,8 @@ async function handleSplitLayers(msg) {
   const reqId = msg.requestId;
   const startedAt = Date.now();
   const imagePath = String(msg.imagePath || "").trim();
+  const splitPrompt = String(msg.splitPrompt || "").trim();
+  const preferredToolUrl = String(msg.toolUrl || "").trim() || null;
   const timeoutSeconds = Math.max(45, Math.min(Number(msg.timeoutSeconds) || 180, 480));
 
   if (!imagePath) {
@@ -2836,9 +2905,10 @@ async function handleSplitLayers(msg) {
     const maxAttempts = 2;
     let splitReady = false;
     let lastProgressText = "";
+    let customPromptApplied = false;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      tab = await ensureImageExtractTab(reqId);
+      tab = await ensureImageExtractTab(reqId, preferredToolUrl, Boolean(splitPrompt));
       busyTabIds.add(tab.id);
       const tracker = getTabApiTracker(tab.id);
       const runStartAt = Date.now();
@@ -2901,6 +2971,24 @@ async function handleSplitLayers(msg) {
         }
       }
 
+      // 1.5 若页面支持自定义拆分方式输入框，总是同步写入本次 splitPrompt（留空则清空，防止上次输入残留串指令）
+      const promptRes = await setSplitPromptInImageExtractOopif(tab.id, splitPrompt).catch(() => null);
+      if (promptRes && promptRes.found && promptRes.data && promptRes.data.found) {
+        if (splitPrompt) {
+          customPromptApplied = true;
+          emitProgress(
+            reqId,
+            `Flow Image Extract (#${tab.id}) 已填入自定义拆分指令 (${splitPrompt.length}字): ${splitPrompt.slice(0, 60)}`
+          );
+        }
+        await swSleep(250);
+      } else if (splitPrompt) {
+        emitProgress(
+          reqId,
+          `提示：当前 Image Extract 工具页 (#${tab.id}) 未检测到自定义拆分输入框，将按默认自动拆分执行`
+        );
+      }
+
       // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结）
       emitProgress(
         reqId,
@@ -2924,6 +3012,7 @@ async function handleSplitLayers(msg) {
       let enteredCloudExtract = false;
       let stalledOnUpload = false;
       let sawWorking = false;
+      let returnedToEmptyCount = 0;
       let lastWakeAt = 0;
       lastProgressText = "";
 
@@ -2945,8 +3034,9 @@ async function handleSplitLayers(msg) {
         const st = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
         if (st && st.found && st.data) {
           const d = st.data;
-          if (d.isError) {
-            const isRl = /rate limit|too many requests|quota|credits|限流|额度/i.test(d.bodyTextSnippet || "");
+          if (d.isError && (sawWorking || Date.now() - uploadStartedAt >= 3500)) {
+            const snippet = d.lastSliceError || d.bodyTextSnippet || "";
+            const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(snippet);
             await deliverResult({
               type: "result",
               requestId: reqId,
@@ -2954,7 +3044,7 @@ async function handleSplitLayers(msg) {
               rateLimited: isRl,
               cooldownSeconds: isRl ? 300 : 0,
               tabId: tab.id,
-              error: `Flow Image Extract 报错: ${d.bodyTextSnippet || "未知错误"}`,
+              error: `Flow Image Extract 报错: ${snippet || "未知错误"}`,
             });
             return;
           }
@@ -2966,6 +3056,7 @@ async function handleSplitLayers(msg) {
             }
           } else if (d.isWorking) {
             sawWorking = true;
+            returnedToEmptyCount = 0;
             const shortMsg = (d.bodyTextSnippet || "").slice(0, 80);
             if (shortMsg && shortMsg !== lastProgressText) {
               lastProgressText = shortMsg;
@@ -2982,6 +3073,23 @@ async function handleSplitLayers(msg) {
                   });
                 });
               }
+            }
+          } else if (sawWorking && d.planeCount === 0) {
+            // 已经进入拆分流程却突然退回初始空白页（说明后端报错且 4.5s Toast 已自动消失），连续 2 次立即快断不再干等！
+            returnedToEmptyCount += 1;
+            if (returnedToEmptyCount >= 2) {
+              const errHint = d.lastSliceError || "服务端拆分中断并退回初始页（通常为配额限额或风控拦截）";
+              const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(errHint);
+              await deliverResult({
+                type: "result",
+                requestId: reqId,
+                ok: false,
+                rateLimited: isRl,
+                cooldownSeconds: isRl ? 300 : 0,
+                tabId: tab.id,
+                error: `Flow Image Extract 拆分中断: ${errHint}`,
+              });
+              return;
             }
           }
         }
