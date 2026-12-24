@@ -46,7 +46,7 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.3.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
 SLOT_BROKER_URL = os.environ.get("GEMINI_SLOT_BROKER_URL", "http://127.0.0.1:18923")
@@ -987,7 +987,12 @@ class FlowBridge:
         return web.json_response({"ok": False, "error": f"unsupported action: {action}"}, status=400)
 
     async def _dispatch_to_worker(
-        self, worker: WorkerConn, payload: dict[str, Any], timeout: float, pool: str
+        self,
+        worker: WorkerConn,
+        payload: dict[str, Any],
+        timeout: float,
+        pool: str,
+        is_failover: bool = False,
     ) -> dict[str, Any]:
         if not worker.alive:
             raise RuntimeError(f"Flow Chrome 扩展 [{worker.label}] 未连接")
@@ -1004,10 +1009,13 @@ class FlowBridge:
             "startedAt": time.time(),
         }
         # 针对 split_layers 按账号安全解析默认自定义工具 URL，绝不把账号 1 的私有工具链接串发给账号 2！
+        # 即使调用方首次显式传了 tool_url，发生自动 Failover 换账号时也强制切换为目标账号自己的工具 URL。
         eff_payload = dict(payload)
-        if cmd_type == "split_layers" and not eff_payload.get("explicitToolUrl"):
+        if cmd_type == "split_layers" and (is_failover or not eff_payload.get("explicitToolUrl")):
             per_acc_url = _resolve_default_extract_tool_url(worker.slot_num)
             eff_payload["toolUrl"] = per_acc_url
+            if is_failover:
+                eff_payload["explicitToolUrl"] = False
 
         message = {**eff_payload, "requestId": req_id}
         if pool == "split":
@@ -1124,7 +1132,13 @@ class FlowBridge:
 
                 sem = worker.split_sem if pool == "split" else worker.gen_sem
                 async with sem:
-                    res = await self._dispatch_to_worker(worker, payload, timeout=timeout, pool=pool)
+                    res = await self._dispatch_to_worker(
+                        worker,
+                        payload,
+                        timeout=timeout,
+                        pool=pool,
+                        is_failover=(attempt > 0),
+                    )
                 last_res = res
 
                 if isinstance(res, dict) and res.get("rateLimited"):

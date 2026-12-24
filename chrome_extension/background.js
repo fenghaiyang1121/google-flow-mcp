@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.20";
+const EXT_VERSION = "1.1.21";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -2469,6 +2469,32 @@ const IMAGE_EXTRACT_STATE_JS = `(() => {
   const hasFileInput = Boolean(document.querySelector('input#fileInput[type="file"]'));
   const isExtractApp = hasFileInput || /Image Extract|Separating depth planes|Upscale layer/i.test(bodyText);
   if (!isExtractApp) return null;
+  if (!window.__flowRafPatched) {
+    window.__flowRafPatched = true;
+    const origRaf = window.requestAnimationFrame.bind(window);
+    const origCancel = window.cancelAnimationFrame.bind(window);
+    const timers = new Map();
+    window.requestAnimationFrame = (cb) => {
+      let done = false;
+      let rafId = 0;
+      const run = (ts) => {
+        if (done) return;
+        done = true;
+        const tid = timers.get(rafId);
+        if (tid !== undefined) { clearTimeout(tid); timers.delete(rafId); }
+        try { cb(ts); } catch (_) {}
+      };
+      rafId = origRaf(run);
+      const tid = setTimeout(() => run(performance.now()), 120);
+      timers.set(rafId, tid);
+      return rafId;
+    };
+    window.cancelAnimationFrame = (id) => {
+      const tid = timers.get(id);
+      if (tid !== undefined) { clearTimeout(tid); timers.delete(id); }
+      return origCancel(id);
+    };
+  }
   const hasCancelBtn = Array.from(document.querySelectorAll("button")).some((b) => {
     if (!/^\\s*(Cancel|取消)\\s*$/i.test(b.innerText || b.textContent || "")) return false;
     const r = b.getBoundingClientRect();
@@ -3101,8 +3127,8 @@ async function handleSplitLayers(msg) {
         await withBriefTabActivation(tab.id, async () => {
           injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
           if (injectRes && injectRes.ok) {
-            const wakeDeadline = Date.now() + 16000;
-            await swSleep(2200);
+            const wakeDeadline = Date.now() + 8000;
+            await swSleep(1800);
             while (Date.now() < wakeDeadline) {
               const wchk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
               if (wchk && wchk.found && wchk.data) {
@@ -3117,11 +3143,11 @@ async function handleSplitLayers(msg) {
                   }
                 }
               }
-              await swSleep(1500);
+              await swSleep(1200);
             }
           }
         });
-      }, 24);
+      }, 16);
       if (!injectRes || !injectRes.ok) {
         throw new Error((injectRes && injectRes.error) || "注入图片到 Image Extract 失败");
       }
