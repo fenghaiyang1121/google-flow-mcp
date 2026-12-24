@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.19";
+const EXT_VERSION = "1.1.20";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -27,7 +27,24 @@ let workerLabel = "";
 let hasCustomExtract = false;
 
 const busyTabIds = new Set();
+const tabOwnerByTabId = new Map(); // tabId -> reqId，确保只有持锁者能释放 busyTabIds，严防并发误删锁
 const reservedTabIds = new Set();
+
+function lockTabForReq(tabId, reqId) {
+  if (typeof tabId !== "number") return;
+  busyTabIds.add(tabId);
+  if (reqId) tabOwnerByTabId.set(tabId, reqId);
+}
+
+function unlockTabForReq(tabId, reqId) {
+  if (typeof tabId !== "number") return;
+  const owner = tabOwnerByTabId.get(tabId);
+  if (!owner || !reqId || owner === reqId) {
+    tabOwnerByTabId.delete(tabId);
+    busyTabIds.delete(tabId);
+    reservedTabIds.delete(tabId);
+  }
+}
 const recentCreatedTabAt = new Map(); // tabId -> timestamp，新建页 45 秒内绝不被自动回收误杀
 const sessionMap = new Map(); // sessionId -> { tabId, projectUrl, lastUsedAt }
 const apiTrackerByTab = new Map(); // tabId -> { startedCount, completedCount, inFlightIds, lastStatusCode, lastUrl, lastError, lastEventTs, recentEvents }
@@ -501,13 +518,19 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
   });
 }
 
-async function createFreshFlowTab(targetUrl = FLOW_HOME_URL) {
+async function createFreshFlowTab(targetUrl = FLOW_HOME_URL, ownerReqId = null) {
   const now = Date.now();
   const waitMs = Math.max(0, 400 - (now - lastTabCreateAt));
   lastTabCreateAt = now + waitMs;
   if (waitMs > 0) await swSleep(waitMs);
   const tab = await chrome.tabs.create({ url: targetUrl, active: false });
+  // 必须在 await waitForTabComplete 之前立刻原子加锁！防止并发任务在页面加载的 10 秒窗口里抢占同一个新建标签页！
   recentCreatedTabAt.set(tab.id, Date.now());
+  if (ownerReqId) {
+    lockTabForReq(tab.id, ownerReqId);
+  } else {
+    busyTabIds.add(tab.id);
+  }
   await waitForTabComplete(tab.id);
   return await chrome.tabs.get(tab.id);
 }
@@ -2727,7 +2750,7 @@ async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCust
         }
         imageExtractToolUrl = normalizeFlowToolUrl(t.url);
         await persistSessionTabs();
-        busyTabIds.add(t.id);
+        lockTabForReq(t.id, reqId);
         reservedTabIds.delete(t.id);
         return t;
       }
@@ -2749,7 +2772,7 @@ async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCust
           if (hasCustom || !requireCustomPrompt) {
             imageExtractToolUrl = normalizeFlowToolUrl(t.url);
             await persistSessionTabs();
-            busyTabIds.add(t.id);
+            lockTabForReq(t.id, reqId);
             reservedTabIds.delete(t.id);
             return t;
           }
@@ -2762,16 +2785,16 @@ async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCust
     if (fallbackTab && !isFlowToolUrl(imageExtractToolUrl)) {
       imageExtractToolUrl = normalizeFlowToolUrl(fallbackTab.url);
       await persistSessionTabs();
-      busyTabIds.add(fallbackTab.id);
+      lockTabForReq(fallbackTab.id, reqId);
       return fallbackTab;
     }
   }
 
-  // 2. 若所有已打开的 Image Extract 页都在忙（多路并发拆图），立即用缓存直达 URL 新开一张独立页并独占！
+  // 2. 若所有已打开的 Image Extract 页都在忙（多路并发拆图），立即用缓存直达 URL 新开一张独立页并从创建瞬间独占加锁！
   if (isFlowToolUrl(imageExtractToolUrl)) {
     emitProgress(reqId, "已有 Image Extract 标签页正忙，正在新开独立并行拆图标签页...");
-    const tab = await createFreshFlowTab(`${imageExtractToolUrl}?mode=APP`);
-    busyTabIds.add(tab.id);
+    const tab = await createFreshFlowTab(`${imageExtractToolUrl}?mode=APP`, reqId);
+    lockTabForReq(tab.id, reqId);
     let nudgedSandbox = false;
     for (let i = 0; i < 24; i++) {
       await swSleep(1000);
@@ -2793,7 +2816,7 @@ async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCust
       imageExtractToolUrl = null;
       await persistSessionTabs();
     }
-    busyTabIds.delete(tab.id);
+    unlockTabForReq(tab.id, reqId);
     try {
       await chrome.tabs.remove(tab.id);
     } catch (_) {}
@@ -2806,12 +2829,12 @@ async function ensureImageExtractTab(reqId, preferredToolUrl = null, requireCust
   let diagNote = "";
 
   if (projBase) {
-    tab = await createFreshFlowTab(`${projBase}/tools`);
-    busyTabIds.add(tab.id);
+    tab = await createFreshFlowTab(`${projBase}/tools`, reqId);
+    lockTabForReq(tab.id, reqId);
     await swSleep(2500);
   } else {
-    tab = await createFreshFlowTab(FLOW_HOME_URL);
-    busyTabIds.add(tab.id);
+    tab = await createFreshFlowTab(FLOW_HOME_URL, reqId);
+    lockTabForReq(tab.id, reqId);
     await swSleep(2500);
     await withUnminimizedWindow(tab.id, async () => {
       await withBriefTabActivation(tab.id, async () => {
@@ -2961,7 +2984,7 @@ async function handleSplitLayers(msg) {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       tab = await ensureImageExtractTab(reqId, preferredToolUrl, Boolean(splitPrompt));
-      busyTabIds.add(tab.id);
+      lockTabForReq(tab.id, reqId);
       const tracker = getTabApiTracker(tab.id);
       const runStartAt = Date.now();
 
@@ -3064,31 +3087,50 @@ async function handleSplitLayers(msg) {
         }
       }
 
-      // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput（最小化时经 Win32 屏幕外唤醒 3s，防止前端 Canvas 冻结）
+      // 2. 通过 CDP 穿透 OOPIF 静默注入本地图片到 #fileInput
+      // 最小化窗口时经 Win32 屏幕外隐身唤醒并持续保持到完成 Preparing/Uploading 进入云端 Extracting（最多 16s），
+      // 彻底防止 3s 过早重新最小化导致浏览器端 Canvas/Image 解码卡死在 Preparing image！
       emitProgress(
         reqId,
         `Flow Image Extract (#${tab.id}${attempt > 1 ? `, 第 ${attempt}/${maxAttempts} 次新页重试` : ""}) 注入待拆分图片并启动 Nano Banana 3 分图层...`
       );
       let injectRes = null;
+      let sawWorking = false;
+      let enteredCloudExtract = false;
       await withUnminimizedWindow(tab.id, async () => {
         await withBriefTabActivation(tab.id, async () => {
           injectRes = await injectFileIntoImageExtractOopif(tab.id, imagePath);
           if (injectRes && injectRes.ok) {
-            await swSleep(3000);
+            const wakeDeadline = Date.now() + 16000;
+            await swSleep(2200);
+            while (Date.now() < wakeDeadline) {
+              const wchk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+              if (wchk && wchk.found && wchk.data) {
+                const wd = wchk.data;
+                if (wd.isError) break;
+                if (wd.isWorking) {
+                  sawWorking = true;
+                  const sn = (wd.bodyTextSnippet || "").slice(0, 80);
+                  if (/Extracting layers|Separating depth|Loading layers|Preparing layer/i.test(sn)) {
+                    enteredCloudExtract = true;
+                    break;
+                  }
+                }
+              }
+              await swSleep(1500);
+            }
           }
         });
-      });
+      }, 24);
       if (!injectRes || !injectRes.ok) {
         throw new Error((injectRes && injectRes.error) || "注入图片到 Image Extract 失败");
       }
 
       // 3. 轮询等待全部分层完成（实时监测 429/403 限流并秒级熔断；上传/预处理 40s 真硬快判 + 自动换新页重试）
       const uploadStartedAt = Date.now();
-      let enteredCloudExtract = false;
       let stalledOnUpload = false;
-      let sawWorking = false;
       let returnedToEmptyCount = 0;
-      let lastWakeAt = 0;
+      let lastWakeAt = Date.now();
       lastProgressText = "";
 
       while (Date.now() < overallDeadline) {
@@ -3109,15 +3151,14 @@ async function handleSplitLayers(msg) {
         const st = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
         if (st && st.found && st.data) {
           const d = st.data;
-          if (d.isError && (sawWorking || Date.now() - uploadStartedAt >= 3500)) {
+          if (d.isError && (sawWorking || Date.now() - uploadStartedAt >= 2000)) {
             const snippet = d.lastSliceError || d.bodyTextSnippet || "";
             const isUnusual = /异常活动|unusual activity/i.test(snippet);
             const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(snippet);
             if (isUnusual) {
               // 该页签 reCAPTCHA 会话已被标脏，立即销毁防止后续任务继续复用连环撞风控！
               const dirtyTabId = tab.id;
-              busyTabIds.delete(dirtyTabId);
-              reservedTabIds.delete(dirtyTabId);
+              unlockTabForReq(dirtyTabId, reqId);
               tab = null;
               try {
                 await chrome.tabs.remove(dirtyTabId);
@@ -3136,9 +3177,16 @@ async function handleSplitLayers(msg) {
             return;
           }
           if (d.isDone) {
-            if (sawWorking || Date.now() - runStartAt > 8000) {
+            // 硬门禁：必须真实经历过本次提交的 sawWorking 工作态，严禁把刷新后延迟加载出的上轮旧缓存图误判为本次已完成！
+            if (sawWorking) {
               enteredCloudExtract = true;
               splitReady = true;
+              break;
+            }
+            // 从未见过 sawWorking 却已经呈现了完整旧图层（说明重置未清干净或刷新回放了旧媒体），立即换干净新页重试！
+            if (Date.now() - uploadStartedAt >= 6000) {
+              pushLog(`Flow Image Extract (#${tab.id}) 检测到未进入工作态即出现疑似旧缓存图层，强制抛弃并换新页重试！`);
+              stalledOnUpload = true;
               break;
             }
           } else if (d.isWorking) {
@@ -3156,9 +3204,9 @@ async function handleSplitLayers(msg) {
                 lastWakeAt = Date.now();
                 await withUnminimizedWindow(tab.id, async () => {
                   await withBriefTabActivation(tab.id, async () => {
-                    await swSleep(2000);
+                    await swSleep(4000);
                   });
-                });
+                }, 14);
               }
             }
           } else if (sawWorking && d.planeCount === 0) {
@@ -3170,8 +3218,7 @@ async function handleSplitLayers(msg) {
               const isRl = /rate limit|too many requests|quota|credits|usage limit|unusual activity|限流|限额|额度|异常活动/i.test(errHint);
               if (isUnusual && tab) {
                 const dirtyTabId = tab.id;
-                busyTabIds.delete(dirtyTabId);
-                reservedTabIds.delete(dirtyTabId);
+                unlockTabForReq(dirtyTabId, reqId);
                 tab = null;
                 try {
                   await chrome.tabs.remove(dirtyTabId);
@@ -3206,8 +3253,7 @@ async function handleSplitLayers(msg) {
 
       if (stalledOnUpload) {
         const staleTabId = tab.id;
-        busyTabIds.delete(staleTabId);
-        reservedTabIds.delete(staleTabId);
+        unlockTabForReq(staleTabId, reqId);
         tab = null;
         try {
           await chrome.tabs.remove(staleTabId);
@@ -3216,7 +3262,7 @@ async function handleSplitLayers(msg) {
         if (attempt < maxAttempts && Date.now() + 25000 < overallDeadline) {
           emitProgress(
             reqId,
-            `Flow 分图层在标签页 #${staleTabId} 上传/预处理超过 40s 无进展（${lastProgressText || "无进度"}），已自动关闭旧页并换干净新标签页重试 (${attempt + 1}/${maxAttempts})...`
+            `Flow 分图层在标签页 #${staleTabId} 上传/预处理异常或超过 40s 无进展（${lastProgressText || "疑似旧图残留/预处理卡死"}），已自动关闭旧页并换干净新标签页重试 (${attempt + 1}/${maxAttempts})...`
           );
           await swSleep(800);
           continue;
@@ -3265,8 +3311,7 @@ async function handleSplitLayers(msg) {
     });
   } finally {
     if (tab && typeof tab.id === "number") {
-      busyTabIds.delete(tab.id);
-      reservedTabIds.delete(tab.id);
+      unlockTabForReq(tab.id, reqId);
     }
     activeTaskCount = Math.max(0, activeTaskCount - 1);
     refreshBadge();
@@ -3276,6 +3321,7 @@ async function handleSplitLayers(msg) {
 
 chrome.tabs.onRemoved.addListener(async (closedTabId) => {
   apiTrackerByTab.delete(closedTabId);
+  tabOwnerByTabId.delete(closedTabId);
   busyTabIds.delete(closedTabId);
   reservedTabIds.delete(closedTabId);
   recentCreatedTabAt.delete(closedTabId);
