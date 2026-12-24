@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.18";
+const EXT_VERSION = "1.1.19";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -21,6 +21,10 @@ let lastTabCreateAt = 0;
 let lastSplitSubmitAt = 0;
 let pruneRunning = false;
 let imageExtractToolUrl = null;
+let workerId = null;
+let workerSlotNum = null;
+let workerLabel = "";
+let hasCustomExtract = false;
 
 const busyTabIds = new Set();
 const reservedTabIds = new Set();
@@ -75,7 +79,8 @@ function refreshBadge() {
       chrome.action.setBadgeText({ text: String(activeTaskCount) });
       chrome.action.setBadgeBackgroundColor({ color: "#2563EB" });
     } else if (ws && ws.readyState === WebSocket.OPEN) {
-      chrome.action.setBadgeText({ text: "ON" });
+      const tag = workerSlotNum ? `#${workerSlotNum}` : "ON";
+      chrome.action.setBadgeText({ text: tag });
       chrome.action.setBadgeBackgroundColor({ color: "#16A34A" });
     } else {
       chrome.action.setBadgeText({ text: "OFF" });
@@ -178,6 +183,28 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
   }, flowApiFilter);
 }
 
+async function ensureWorkerId() {
+  if (workerId) return workerId;
+  try {
+    const data = await chrome.storage.local.get(["flowBridgeWorkerId", "flowHasCustomExtract"]);
+    if (typeof data.flowBridgeWorkerId === "string" && data.flowBridgeWorkerId.trim()) {
+      workerId = data.flowBridgeWorkerId.trim();
+    } else {
+      const rand = Math.random().toString(36).slice(2, 10);
+      workerId = `flow_w_${rand}`;
+      await chrome.storage.local.set({ flowBridgeWorkerId: workerId });
+    }
+    if (typeof data.flowHasCustomExtract === "boolean") {
+      hasCustomExtract = data.flowHasCustomExtract;
+    }
+  } catch (_) {
+    if (!workerId) {
+      workerId = `flow_w_${Math.random().toString(36).slice(2, 10)}`;
+    }
+  }
+  return workerId;
+}
+
 async function persistSessionTabs() {
   try {
     const obj = {};
@@ -191,13 +218,15 @@ async function persistSessionTabs() {
     await chrome.storage.local.set({
       flowSessionMapObj: obj,
       flowImageExtractToolUrl: imageExtractToolUrl || null,
+      flowHasCustomExtract: Boolean(hasCustomExtract),
     });
   } catch (_) {}
 }
 
 async function restoreSessionTabs() {
   try {
-    const data = await chrome.storage.local.get(["flowSessionMapObj", "flowImageExtractToolUrl"]);
+    await ensureWorkerId();
+    const data = await chrome.storage.local.get(["flowSessionMapObj", "flowImageExtractToolUrl", "flowHasCustomExtract"]);
     const obj = data.flowSessionMapObj || {};
     for (const [sid, rec] of Object.entries(obj)) {
       if (rec && typeof rec === "object") {
@@ -210,6 +239,9 @@ async function restoreSessionTabs() {
     }
     if (isFlowToolUrl(data.flowImageExtractToolUrl)) {
       imageExtractToolUrl = normalizeFlowToolUrl(data.flowImageExtractToolUrl);
+    }
+    if (typeof data.flowHasCustomExtract === "boolean") {
+      hasCustomExtract = data.flowHasCustomExtract;
     }
     if (typeof restoreToolUrlMap === "function") {
       await restoreToolUrlMap();
@@ -257,10 +289,11 @@ function safeSend(obj) {
 }
 
 async function deliverResult(obj) {
-  // 带图片的大体积结果优先走本地 HTTP POST /api/result，彻底规避 Chrome WebSocket 单帧大小上限导致断开！
+  // 带图片/图层的大体积结果优先走本地 HTTP POST /api/result，彻底规避 Chrome WebSocket 单帧大小上限导致断开！
   const hasImages = Array.isArray(obj && obj.images) && obj.images.length > 0;
   const hasVideos = Array.isArray(obj && obj.videos) && obj.videos.length > 0;
-  if (hasImages || hasVideos) {
+  const hasLayers = Array.isArray(obj && obj.layers) && obj.layers.length > 0;
+  if (hasImages || hasVideos || hasLayers) {
     try {
       const resp = await fetch(`http://127.0.0.1:${currentPort}/api/result`, {
         method: "POST",
@@ -311,6 +344,7 @@ function scheduleReconnect() {
 
 async function connectWebSocket(force = false) {
   await loadPort();
+  const wid = await ensureWorkerId();
   if (!force && ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -331,7 +365,7 @@ async function connectWebSocket(force = false) {
   }
   stopPing();
 
-  const url = `ws://127.0.0.1:${currentPort}/ws`;
+  const url = `ws://127.0.0.1:${currentPort}/ws?workerId=${encodeURIComponent(wid)}`;
   let socket;
   try {
     socket = new WebSocket(url);
@@ -353,9 +387,12 @@ async function connectWebSocket(force = false) {
     if (ws !== socket) return;
     safeSend({
       type: "hello",
+      workerId: wid,
       version: EXT_VERSION,
       flowTabs,
       managedSessions: getManagedSessionsList(),
+      imageExtractToolUrl: imageExtractToolUrl || null,
+      hasCustomExtract: Boolean(hasCustomExtract),
     });
   };
 
@@ -367,7 +404,20 @@ async function connectWebSocket(force = false) {
     } catch (_) {
       return;
     }
-    if (msg.type === "pong") return;
+    if (msg.type === "pong" || msg.type === "hello_ack") {
+      const prevLabel = workerLabel;
+      if (typeof msg.slotNum === "number" && msg.slotNum >= 1) {
+        workerSlotNum = msg.slotNum;
+      }
+      if (typeof msg.label === "string" && msg.label) {
+        workerLabel = msg.label;
+      }
+      if (workerLabel && workerLabel !== prevLabel) {
+        pushLog(`已分配多账号池身份: ${workerLabel} (${workerId})`);
+        refreshBadge();
+      }
+      return;
+    }
     if (msg.type === "probe_dom") {
       void handleProbeDom(msg);
     } else if (msg.type === "interact_probe") {
@@ -2976,6 +3026,18 @@ async function handleSplitLayers(msg) {
       // 1.5 若页面支持自定义拆分方式输入框，总是同步写入本次 splitPrompt（留空则清空，防止上次输入残留串指令）
       const promptRes = await setSplitPromptInImageExtractOopif(tab.id, splitPrompt).catch(() => null);
       if (promptRes && promptRes.found && promptRes.data && promptRes.data.found) {
+        if (!hasCustomExtract) {
+          hasCustomExtract = true;
+          void persistSessionTabs();
+          safeSend({
+            type: "tabs_update",
+            workerId,
+            flowTabs: await listFlowTabs(),
+            managedSessions: getManagedSessionsList(),
+            imageExtractToolUrl: imageExtractToolUrl || null,
+            hasCustomExtract: true,
+          });
+        }
         if (splitPrompt) {
           customPromptApplied = true;
           emitProgress(
@@ -3244,8 +3306,11 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     const flowTabs = await listFlowTabs();
     safeSend({
       type: "tabs_update",
+      workerId,
       flowTabs,
       managedSessions: getManagedSessionsList(),
+      imageExtractToolUrl: imageExtractToolUrl || null,
+      hasCustomExtract: Boolean(hasCustomExtract),
     });
   }
 });
@@ -3262,6 +3327,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       sendResponse({
         version: EXT_VERSION,
         connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+        workerId: workerId || "",
+        workerSlotNum,
+        workerLabel: workerLabel || "",
+        hasCustomExtract: Boolean(hasCustomExtract),
         activeTaskCount,
         port: currentPort,
         flowTabs: tabs,

@@ -9,6 +9,7 @@
     .badge { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; }
     .on { background: #16a34a; color: #fff; }
     .off { background: #475569; color: #fff; }
+    .acc { background: #2563eb; color: #fff; margin-left: 4px; }
     .controls { display: flex; gap: 6px; margin-bottom: 10px; }
     input { flex: 1; padding: 5px 8px; border-radius: 6px; border: 1px solid #334155; background: #1e293b; color: #f8fafc; }
     button { padding: 5px 10px; border-radius: 6px; border: 0; background: #2563eb; color: #fff; cursor: pointer; }
@@ -18,7 +19,7 @@
 </head>
 <body>
   <div class="row">
-    <strong>Google Flow Bridge <span id="ver"></span></strong>
+    <strong>Google Flow Bridge <span id="ver"></span><span id="accountBadge" class="badge acc" style="display:none"></span></strong>
     <span id="status" class="badge off">未连接</span>
   </div>
   <div class="row">

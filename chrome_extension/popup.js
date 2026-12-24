@@ -1,5 +1,14 @@
 function render(state) {
   document.getElementById("ver").textContent = state.version ? `v${state.version}` : "";
+  const accEl = document.getElementById("accountBadge");
+  if (accEl) {
+    if (state.workerLabel) {
+      accEl.textContent = state.workerLabel;
+      accEl.style.display = "inline-block";
+    } else {
+      accEl.style.display = "none";
+    }
+  }
   const st = document.getElementById("status");
   if (state.connected) {
     st.textContent = "已连接";

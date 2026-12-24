@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Google Flow MCP Server v1.2.1 (Stdio + Local WebSocket/HTTP Bridge + Auto Rate-Limit Circuit Breaker)
+Google Labs Flow MCP Server v1.0.0 (Stdio + Local WebSocket/HTTP Bridge + Auto Rate-Limit Circuit Breaker)
 
 架构：
-  MCP Client (Antigravity / Cursor / Claude Desktop / etc.)
+  Antigravity (多项目 / 多对话 MCP Client)
       <-- stdio JSON-RPC -->
   server.py (FastMCP + aiohttp Bridge on 127.0.0.1:18924)
+      ├── 自动联动本机 18923 槽位调度器（遇 Flow 429/403/限流提示自动秒熔断并上报 300s 全局冷却）
       └── WebSocket (/ws) --> Chrome MV3 Extension (Service Worker 驱动无冻结 + webRequest 实时抓限流)
-          └── https://flow.google.com
+          └── https://labs.google/fx/tools/flow
 
 核心特性：
-- 彻底免手动提交：在用户已登录的真实 Chrome 里自动填写提示词、挂载参考图并通过 CDP 真实点击提交。
-- 限流秒级熔断不卡对话：实时监听底层请求与页面提示，遇到 429/403/限流几秒内立刻返回清晰状态。
-- 5 路并发 + 5 大 Nano Banana 3 专属工具小程序全面 MCP 化。
-- 后台任务机制防 MCP 180s 超时：超过 150s 先返 pending + job_id，完成后无损封装 RGBA PNG 落盘。
+- 彻底免手动提交：在用户已登录的真实 Chrome 里自动填写提示词、挂载参考图并触发提交，不再卡在浏览器子代理人工确认。
+- 限流秒级熔断不卡对话：实时监听 labs.google / aisandbox-pa.googleapis.com 底层请求与页面 Toast，遇到 429/限流/额度不足几秒内立刻返回清晰状态，绝不傻等几分钟卡死对话。
+- 后台任务机制防 MCP 180s 超时：超过 150s 先返 pending + job_id，完成后自动无损封装 RGBA PNG 落盘。
 - Leader/Follower 多窗口无缝复用 18924 端口，256MiB 大图回传上限。
 """
 
@@ -46,25 +46,44 @@ try:
 except ImportError:
     PILImage = None
 
-SERVER_VERSION = "1.2.7"
+SERVER_VERSION = "1.3.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("GOOGLE_FLOW_PORT", "18924"))
+SLOT_BROKER_URL = os.environ.get("GEMINI_SLOT_BROKER_URL", "http://127.0.0.1:18923")
 MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_MAX_CONCURRENCY", "10")))
 SPLIT_MAX_CONCURRENCY = max(1, int(os.environ.get("GOOGLE_FLOW_SPLIT_MAX_CONCURRENCY", "5")))
 MAX_PAYLOAD_BYTES = 256 * 1024 * 1024  # 256 MB
 DEFAULT_RATE_LIMIT_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_COOLDOWN_SECONDS", "180"))
 DAILY_QUOTA_COOLDOWN = int(os.environ.get("GOOGLE_FLOW_DAILY_QUOTA_COOLDOWN", "600"))
 CUSTOM_EXTRACT_TOOL_URL_FILE = Path(__file__).resolve().parent / "custom_extract_tool_url.txt"
+WORKER_REGISTRY_FILE = Path(__file__).resolve().parent / "worker_registry.json"
 
 
-def _resolve_default_extract_tool_url() -> str | None:
-    env_url = os.environ.get("GOOGLE_FLOW_EXTRACT_TOOL_URL", "").strip()
-    if env_url.startswith("https://flow.google.com/"):
-        return env_url
+def _resolve_default_extract_tool_url(slot_num: int = 1) -> str | None:
+    """
+    解析默认自定义 Image Extract 工具页 URL。
+    支持：
+    - 环境变量 GOOGLE_FLOW_EXTRACT_TOOL_URL（作用于主账号 1）或 GOOGLE_FLOW_EXTRACT_TOOL_URL_2（作用于账号 2）
+    - custom_extract_tool_url.txt：单行 URL（仅作用于账号 1，防多账号私有 URL 串号 403），
+      或 JSON 对象 {"1": "https://...", "2": "https://..."} 按账号映射！
+    """
+    env_specific = os.environ.get(f"GOOGLE_FLOW_EXTRACT_TOOL_URL_{slot_num}", "").strip()
+    if env_specific.startswith("https://flow.google.com/"):
+        return env_specific
+    if slot_num == 1:
+        env_url = os.environ.get("GOOGLE_FLOW_EXTRACT_TOOL_URL", "").strip()
+        if env_url.startswith("https://flow.google.com/"):
+            return env_url
     try:
         if CUSTOM_EXTRACT_TOOL_URL_FILE.is_file():
             txt = CUSTOM_EXTRACT_TOOL_URL_FILE.read_text(encoding="utf-8").strip()
-            if txt.startswith("https://flow.google.com/"):
+            if txt.startswith("{"):
+                mapping = json.loads(txt)
+                if isinstance(mapping, dict):
+                    u = str(mapping.get(str(slot_num)) or "").strip()
+                    if u.startswith("https://flow.google.com/"):
+                        return u
+            elif slot_num == 1 and txt.startswith("https://flow.google.com/"):
                 return txt
     except Exception:
         pass
@@ -172,6 +191,7 @@ class _Win32OffscreenWaker:
         user32 = self._user32
         if not user32.IsWindow(hwnd):
             return
+        # 若用户在这 0.5 秒内主动点击任务栏将 Chrome 切到前台，仅恢复原位置而不强行重新最小化
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
         wp = self._WINDOWPLACEMENT()
         wp.length = ctypes.sizeof(self._WINDOWPLACEMENT)
@@ -192,6 +212,7 @@ class _Win32OffscreenWaker:
         user32 = self._user32
         wintypes = self._wintypes
         with self._lock:
+            # 包含已被其他并发任务唤醒到屏幕外的窗口，保证嵌套调用共享引用计数
             target_hwnds = list(self._orig_by_hwnd.keys())
             fresh_minimized = self._find_minimized_chrome_hwnds(title_hint)
             for h in fresh_minimized:
@@ -349,11 +370,97 @@ def _resolve_output_targets(
     return targets
 
 
+async def _notify_slot_broker_release(
+    lease_id: str | None = None,
+    cooldown_seconds: int = 0,
+) -> None:
+    """将 flow 租约归还或全局冷却熔断同步上报给本机 18923 槽位调度器（静默容错）。"""
+    if not lease_id and cooldown_seconds <= 0:
+        return
+    payload: dict[str, Any] = {
+        "leaseIds": [lease_id] if lease_id else [],
+        "cooldownChannel": "flow" if cooldown_seconds > 0 else None,
+        "cooldownSeconds": int(cooldown_seconds or 0),
+    }
+    try:
+        timeout = aiohttp.ClientTimeout(total=4)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(f"{SLOT_BROKER_URL}/api/slots/release", json=payload) as resp:
+                if resp.status == 200:
+                    logger.info(
+                        "已向全局槽位调度器上报 Flow 状态: lease=%s cooldown=%ds",
+                        lease_id,
+                        cooldown_seconds,
+                    )
+    except Exception as exc:
+        logger.debug("上报全局槽位调度器跳过（18923 未运行或不可达）: %s", exc)
+
+
+class WorkerConn:
+    """单个 Chrome Profile / Google 账号的独立连接、并发信号量与独立冷却熔断器。"""
+
+    def __init__(self, worker_id: str, slot_num: int, ws: web.WebSocketResponse) -> None:
+        self.worker_id = worker_id
+        self.slot_num = slot_num
+        self.label = f"账号{slot_num}"
+        self.ws = ws
+        self.ext_info: dict[str, Any] = {}
+        self.last_seen: float = time.time()
+        self.connected_at: str = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.gen_sem = asyncio.Semaphore(MAX_CONCURRENCY)
+        self.split_sem = asyncio.Semaphore(SPLIT_MAX_CONCURRENCY)
+        self.gen_active: int = 0
+        self.split_active: int = 0
+        self.gen_cooldown_until: float = 0.0
+        self.gen_rate_limit_reason: str = ""
+        self.split_cooldown_until: float = 0.0
+        self.split_rate_limit_reason: str = ""
+
+    @property
+    def alive(self) -> bool:
+        return self.ws is not None and not self.ws.closed
+
+    def cooldown_remaining(self, pool: str) -> int:
+        until = self.split_cooldown_until if pool == "split" else self.gen_cooldown_until
+        return max(0, int(round(until - time.time())))
+
+    def cooldown_reason(self, pool: str) -> str:
+        if self.cooldown_remaining(pool) <= 0:
+            return ""
+        return self.split_rate_limit_reason if pool == "split" else self.gen_rate_limit_reason
+
+    def record_rate_limit(self, seconds: int, reason: str, pool: str) -> None:
+        until = time.time() + max(30, seconds)
+        if pool == "split":
+            if until > self.split_cooldown_until:
+                self.split_cooldown_until = until
+            self.split_rate_limit_reason = reason
+            logger.warning("Flow 拆图层 [%s] 触发独立冷却熔断 (%ds): %s", self.label, seconds, reason)
+        else:
+            if until > self.gen_cooldown_until:
+                self.gen_cooldown_until = until
+            self.gen_rate_limit_reason = reason
+            logger.warning("Flow 生图 [%s] 触发独立冷却熔断 (%ds): %s", self.label, seconds, reason)
+
+    def clear_cooldown(self, pool: str) -> list[str]:
+        cleared: list[str] = []
+        if pool in ("gen", "all") and self.cooldown_remaining("gen") > 0:
+            self.gen_cooldown_until = 0.0
+            self.gen_rate_limit_reason = ""
+            cleared.append(f"{self.label}:gen")
+        if pool in ("split", "all") and self.cooldown_remaining("split") > 0:
+            self.split_cooldown_until = 0.0
+            self.split_rate_limit_reason = ""
+            cleared.append(f"{self.label}:split")
+        return cleared
+
+
 class FlowBridge:
     """
-    本地 Bridge，支持 Leader / Follower 双模式：
-    - Leader：独占 127.0.0.1:18924，提供 /ws（连 Chrome 扩展）、/health、/api/command
-    - Follower：自动通过 HTTP 转发命令到 Leader，支持多客户端窗口并发共享
+    本地 Bridge，支持 Leader / Follower 双模式 + 多 Chrome 账号 Worker 池：
+    - Leader：独占 127.0.0.1:18924，支持同时挂载多个独立 Chrome 浏览器（多 Google 账号），
+      每个账号拥有独立拆图/生图并发与独立冷却熔断，拆图支持多号负载均衡与自动故障转移
+    - Follower：自动通过 HTTP 转发命令到 Leader，支持多 Antigravity 窗口并发共享
     """
 
     def __init__(self, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
@@ -361,19 +468,51 @@ class FlowBridge:
         self.port = port
         self.mode: str = "init"
         self.runner: web.AppRunner | None = None
-        self.ws: web.WebSocketResponse | None = None
-        self.ext_info: dict[str, Any] = {}
-        self.last_seen: float = 0.0
+        self.workers: dict[str, WorkerConn] = {}
+        self._worker_slot_map: dict[str, int] = self._load_worker_registry()
+        self._session_worker: dict[str, str] = {}
         self.pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.pending_meta: dict[str, dict[str, Any]] = {}
-        # 生图(10路)与图层拆分(5路)使用完全独立的并发信号量与冷却熔断器
-        self._gen_sem = asyncio.Semaphore(MAX_CONCURRENCY)
-        self._split_sem = asyncio.Semaphore(SPLIT_MAX_CONCURRENCY)
         self._session_locks: dict[str, asyncio.Lock] = {}
-        self._gen_cooldown_until: float = 0.0
-        self._gen_rate_limit_reason: str = ""
-        self._split_cooldown_until: float = 0.0
-        self._split_rate_limit_reason: str = ""
+
+    def _load_worker_registry(self) -> dict[str, int]:
+        try:
+            if WORKER_REGISTRY_FILE.is_file():
+                raw = json.loads(WORKER_REGISTRY_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): int(v) for k, v in raw.items() if isinstance(v, int) and v >= 1}
+        except Exception:
+            pass
+        return {}
+
+    def _save_worker_registry(self) -> None:
+        try:
+            WORKER_REGISTRY_FILE.write_text(
+                json.dumps(self._worker_slot_map, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def _alloc_slot_num(self, worker_id: str) -> int:
+        if worker_id == "legacy_worker_1":
+            return 1
+        if worker_id in self._worker_slot_map:
+            return self._worker_slot_map[worker_id]
+        used = set(self._worker_slot_map.values())
+        n = 1
+        while n in used:
+            n += 1
+        self._worker_slot_map[worker_id] = n
+        self._save_worker_registry()
+        return n
+
+    def _alive_workers(self) -> list[WorkerConn]:
+        return sorted([w for w in self.workers.values() if w.alive], key=lambda w: w.slot_num)
+
+    def _primary_worker(self) -> WorkerConn | None:
+        ws_list = self._alive_workers()
+        return ws_list[0] if ws_list else None
 
     def _get_session_lock(self, session_id: str | None) -> asyncio.Lock | None:
         if not session_id:
@@ -386,51 +525,99 @@ class FlowBridge:
 
     @property
     def extension_connected(self) -> bool:
-        return self.ws is not None and not self.ws.closed
+        return len(self._alive_workers()) > 0
 
     @staticmethod
     def _pool_for_cmd(cmd_type: str | None) -> str:
         return "split" if cmd_type == "split_layers" else "gen"
 
     def cooldown_remaining_for(self, pool: str) -> int:
-        until = self._split_cooldown_until if pool == "split" else self._gen_cooldown_until
-        return max(0, int(round(until - time.time())))
+        alive = self._alive_workers()
+        if not alive:
+            return 0
+        # 只要有任意 1 个在线账号未冷却，整体池子就处于可用状态（冷却为 0）；全部冷却时取最快恢复的那个倒计时
+        rems = [w.cooldown_remaining(pool) for w in alive]
+        return 0 if any(r == 0 for r in rems) else min(rems)
 
     def cooldown_reason_for(self, pool: str) -> str:
-        if self.cooldown_remaining_for(pool) <= 0:
+        alive = self._alive_workers()
+        if not alive:
             return ""
-        return self._split_rate_limit_reason if pool == "split" else self._gen_rate_limit_reason
+        if any(w.cooldown_remaining(pool) == 0 for w in alive):
+            return ""
+        for w in alive:
+            r = w.cooldown_reason(pool)
+            if r:
+                return f"[{w.label}] {r}"
+        return ""
 
     @property
     def cooldown_remaining(self) -> int:
         return self.cooldown_remaining_for("gen")
 
-    def record_rate_limit(self, seconds: int, reason: str, pool: str = "gen") -> None:
-        until = time.time() + max(30, seconds)
-        if pool == "split":
-            if until > self._split_cooldown_until:
-                self._split_cooldown_until = until
-            self._split_rate_limit_reason = reason
-            logger.warning("Flow 拆图层触发独立冷却熔断 (%ds): %s", seconds, reason)
-        else:
-            if until > self._gen_cooldown_until:
-                self._gen_cooldown_until = until
-            self._gen_rate_limit_reason = reason
-            logger.warning("Flow 生图触发独立冷却熔断 (%ds): %s", seconds, reason)
-
-    def clear_cooldown(self, pool: str = "all") -> dict[str, Any]:
+    def clear_cooldown(self, pool: str = "all", account: int | None = None) -> dict[str, Any]:
         cleared: list[str] = []
-        if pool in ("gen", "all") and self.cooldown_remaining_for("gen") > 0:
-            self._gen_cooldown_until = 0.0
-            self._gen_rate_limit_reason = ""
-            cleared.append("gen")
-        if pool in ("split", "all") and self.cooldown_remaining_for("split") > 0:
-            self._split_cooldown_until = 0.0
-            self._split_rate_limit_reason = ""
-            cleared.append("split")
+        for w in self._alive_workers():
+            if account is not None and w.slot_num != account:
+                continue
+            cleared.extend(w.clear_cooldown(pool))
         if cleared:
             logger.info("手动清除 Flow 本地冷却: %s", cleared)
         return {"ok": True, "cleared": cleared, "status": self._local_status()}
+
+    def _pick_worker(
+        self,
+        pool: str,
+        session_id: str | None = None,
+        account: int | None = None,
+        exclude_worker_ids: set[str] | None = None,
+        ignore_cooldown: bool = False,
+        prefer_custom_extract: bool = False,
+    ) -> WorkerConn | None:
+        exclude = exclude_worker_ids or set()
+        alive = [w for w in self._alive_workers() if w.worker_id not in exclude]
+        if not alive:
+            return None
+        if account is not None:
+            for w in alive:
+                if w.slot_num == account:
+                    if ignore_cooldown or w.cooldown_remaining(pool) == 0:
+                        return w
+                    return None
+            return None
+
+        # 对生图类任务：若该 session 已绑定过某在线且未冷却的账号，优先续写同账号同项目
+        if pool == "gen" and session_id:
+            bound_wid = self._session_worker.get(session_id)
+            if bound_wid and bound_wid not in exclude:
+                bw = self.workers.get(bound_wid)
+                if bw and bw.alive and (ignore_cooldown or bw.cooldown_remaining("gen") == 0):
+                    return bw
+
+        ready = [w for w in alive if (ignore_cooldown or w.cooldown_remaining(pool) == 0)]
+        if not ready:
+            return None
+
+        if pool == "split":
+            # 拆图主备保底路由：
+            # 1) 始终优先使用主账号（账号1，slot_num 最小）直到满槽、冷却或离线；
+            # 2) 账号2及以上作为保底热备渠道：仅当主账号满槽、冷却、离线或触发限流自动 Failover 时接管！
+            # 3) 若带 split_prompt 且有未满槽账号已配置自定义指令工具，优先选用支持自定义指令的账号。
+            def _split_sort_key(w: WorkerConn) -> tuple[int, int, int, int]:
+                has_custom = bool(
+                    w.ext_info.get("hasCustomExtract") or _resolve_default_extract_tool_url(w.slot_num)
+                )
+                is_full = 1 if w.split_active >= SPLIT_MAX_CONCURRENCY else 0
+                if prefer_custom_extract:
+                    return (is_full, 0 if has_custom else 1, w.slot_num, w.split_active)
+                return (is_full, w.slot_num, w.split_active, 0 if has_custom else 1)
+
+            ready.sort(key=_split_sort_key)
+            return ready[0]
+
+        # 生图默认优先主账号（账号1），仅当主号已满槽时自然借用副账号
+        ready.sort(key=lambda w: (1 if w.gen_active >= MAX_CONCURRENCY else 0, w.slot_num, w.gen_active))
+        return ready[0]
 
     async def start(self) -> None:
         app = web.Application(client_max_size=MAX_PAYLOAD_BYTES)
@@ -449,7 +636,7 @@ class FlowBridge:
             self.runner = runner
             self.mode = "leader"
             logger.info(
-                "Google Flow Bridge 启动成功 (LEADER v%s): ws://%s:%d/ws (生图并发=%d, 拆图并发=%d)",
+                "Google Flow Bridge 启动成功 (LEADER v%s 多账号池): ws://%s:%d/ws (单号生图并发=%d, 单号拆图并发=%d)",
                 SERVER_VERSION,
                 self.host,
                 self.port,
@@ -466,8 +653,13 @@ class FlowBridge:
             )
 
     async def stop(self) -> None:
-        if self.ws and not self.ws.closed:
-            await self.ws.close()
+        for w in list(self.workers.values()):
+            if w.alive:
+                try:
+                    await w.ws.close()
+                except Exception:
+                    pass
+        self.workers.clear()
         if self.runner:
             await self.runner.cleanup()
             self.runner = None
@@ -480,90 +672,178 @@ class FlowBridge:
         )
         await ws.prepare(request)
 
-        if self.ws and not self.ws.closed:
-            logger.info("检测到新的 Flow Chrome 扩展连接，平滑替换旧连接")
-            try:
-                await self.ws.close(code=4000, message=b"replaced")
-            except Exception:
-                pass
+        # 支持 query 参数 ?workerId=xxx（或由首次 hello 消息携带 workerId）
+        initial_wid = str(request.query.get("workerId") or "").strip()
+        temp_wid = initial_wid or f"conn_{uuid.uuid4().hex[:10]}"
+        worker: WorkerConn | None = None
 
-        self.ws = ws
-        self.last_seen = time.time()
-        logger.info("Flow Chrome 扩展已连接 WebSocket")
+        if initial_wid:
+            old = self.workers.get(initial_wid)
+            if old and old.alive:
+                logger.info("Flow 扩展 [%s] 重新连接，平滑替换旧连接", old.label)
+                try:
+                    await old.ws.close(code=4000, message=b"replaced")
+                except Exception:
+                    pass
+            slot_num = self._alloc_slot_num(initial_wid)
+            worker = WorkerConn(initial_wid, slot_num, ws)
+            # 保留重连前仍在冷却的熔断状态，防重连绕过冷却
+            if old:
+                worker.gen_cooldown_until = old.gen_cooldown_until
+                worker.gen_rate_limit_reason = old.gen_rate_limit_reason
+                worker.split_cooldown_until = old.split_cooldown_until
+                worker.split_rate_limit_reason = old.split_rate_limit_reason
+            self.workers[initial_wid] = worker
+            logger.info("Flow Chrome 扩展 [%s | %s] 已连接 WebSocket (当前在线账号=%d)", worker.label, initial_wid, len(self._alive_workers()))
+        else:
+            logger.info("Flow Chrome 扩展新连接接入 (%s)，等待 hello 握手...", temp_wid)
 
         try:
             async for msg in ws:
-                self.last_seen = time.time()
+                if worker:
+                    worker.last_seen = time.time()
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
                     except json.JSONDecodeError:
                         continue
-                    await self._on_ws_message(data)
+                    worker = await self._on_ws_message(ws, worker, data)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     logger.warning("Flow WebSocket 异常: %s", ws.exception())
         finally:
-            if self.ws is ws:
-                self.ws = None
-                logger.info("Flow Chrome 扩展 WebSocket 已断开")
-                for req_id, fut in list(self.pending.items()):
-                    if not fut.done():
-                        fut.set_exception(
-                            RuntimeError("任务执行期间 Flow Chrome 扩展断开连接，请检查扩展是否仍在运行")
-                        )
-                    self.pending.pop(req_id, None)
-                    self.pending_meta.pop(req_id, None)
+            if worker and self.workers.get(worker.worker_id) is worker:
+                self.workers.pop(worker.worker_id, None)
+                logger.info(
+                    "Flow Chrome 扩展 [%s | %s] WebSocket 已断开 (剩余在线账号=%d)",
+                    worker.label,
+                    worker.worker_id,
+                    len(self._alive_workers()),
+                )
+                for req_id, meta in list(self.pending_meta.items()):
+                    if meta.get("workerId") == worker.worker_id:
+                        fut = self.pending.pop(req_id, None)
+                        self.pending_meta.pop(req_id, None)
+                        if fut and not fut.done():
+                            fut.set_exception(
+                                RuntimeError(f"任务执行期间 Flow Chrome 扩展 [{worker.label}] 断开连接")
+                            )
         return ws
 
-    async def _on_ws_message(self, data: dict[str, Any]) -> None:
+    async def _on_ws_message(
+        self, ws: web.WebSocketResponse, worker: WorkerConn | None, data: dict[str, Any]
+    ) -> WorkerConn | None:
         msg_type = data.get("type")
         if msg_type == "hello":
-            self.ext_info = {
+            wid = str(data.get("workerId") or "").strip() or "legacy_worker_1"
+            if worker is None or worker.worker_id != wid:
+                old = self.workers.get(wid)
+                if old and old.alive and old.ws is not ws:
+                    logger.info("Flow 扩展 [%s] 新连接握手完成，平滑替换旧连接", old.label)
+                    try:
+                        await old.ws.close(code=4000, message=b"replaced")
+                    except Exception:
+                        pass
+                slot_num = self._alloc_slot_num(wid)
+                new_worker = WorkerConn(wid, slot_num, ws)
+                if old:
+                    new_worker.gen_cooldown_until = old.gen_cooldown_until
+                    new_worker.gen_rate_limit_reason = old.gen_rate_limit_reason
+                    new_worker.split_cooldown_until = old.split_cooldown_until
+                    new_worker.split_rate_limit_reason = old.split_rate_limit_reason
+                self.workers[wid] = new_worker
+                worker = new_worker
+
+            worker.last_seen = time.time()
+            worker.ext_info = {
+                "workerId": worker.worker_id,
+                "slotNum": worker.slot_num,
+                "label": worker.label,
                 "version": data.get("version"),
                 "flowTabs": data.get("flowTabs", []),
                 "managedSessions": data.get("managedSessions", []),
-                "connectedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "imageExtractToolUrl": data.get("imageExtractToolUrl"),
+                "hasCustomExtract": bool(data.get("hasCustomExtract")),
+                "connectedAt": worker.connected_at,
             }
-            logger.info("Flow 扩展握手完成: version=%s tabs=%d", data.get("version"), len(data.get("flowTabs", [])))
-            return
+            logger.info(
+                "Flow 扩展握手完成 [%s | %s]: version=%s tabs=%d (在线账号=%d)",
+                worker.label,
+                worker.worker_id,
+                data.get("version"),
+                len(data.get("flowTabs", [])),
+                len(self._alive_workers()),
+            )
+            if worker.alive:
+                try:
+                    await worker.ws.send_json(
+                        {
+                            "type": "hello_ack",
+                            "workerId": worker.worker_id,
+                            "slotNum": worker.slot_num,
+                            "label": worker.label,
+                            "serverVersion": SERVER_VERSION,
+                        }
+                    )
+                except Exception:
+                    pass
+            return worker
+
+        if worker is None:
+            return None
+
         if msg_type == "ping":
-            if self.ws and not self.ws.closed:
-                await self.ws.send_json({"type": "pong", "ts": time.time()})
-            return
+            if worker.alive:
+                await worker.ws.send_json({"type": "pong", "ts": time.time(), "slotNum": worker.slot_num, "label": worker.label})
+            return worker
         if msg_type == "tabs_update":
-            self.ext_info["flowTabs"] = data.get("flowTabs", [])
+            worker.ext_info["flowTabs"] = data.get("flowTabs", [])
             if "managedSessions" in data:
-                self.ext_info["managedSessions"] = data["managedSessions"]
-            return
+                worker.ext_info["managedSessions"] = data["managedSessions"]
+            if "imageExtractToolUrl" in data:
+                worker.ext_info["imageExtractToolUrl"] = data.get("imageExtractToolUrl")
+            if "hasCustomExtract" in data:
+                worker.ext_info["hasCustomExtract"] = bool(data.get("hasCustomExtract"))
+            return worker
         if msg_type == "progress":
             logger.info(
-                "[Flow任务 %s] %s",
+                "[Flow任务 %s | %s] %s",
                 data.get("requestId", "?"),
+                worker.label,
                 data.get("message", ""),
             )
-            return
+            return worker
         if msg_type == "result":
             req_id = data.get("requestId")
             fut = self.pending.pop(req_id, None)
             self.pending_meta.pop(req_id, None)
             if fut and not fut.done():
                 fut.set_result(data)
+        return worker
 
     def _local_status(self) -> dict[str, Any]:
-        connected = self.extension_connected
+        alive = self._alive_workers()
+        connected = len(alive) > 0
         now = time.time()
-        gen_active = 0
-        split_active = 0
+
+        gen_active = sum(w.gen_active for w in alive)
+        split_active = sum(w.split_active for w in alive)
+        gen_cap = MAX_CONCURRENCY * max(1, len(alive))
+        split_cap = SPLIT_MAX_CONCURRENCY * max(1, len(alive))
+        gen_avail = sum(
+            max(0, MAX_CONCURRENCY - w.gen_active) for w in alive if w.cooldown_remaining("gen") == 0
+        )
+        split_avail = sum(
+            max(0, SPLIT_MAX_CONCURRENCY - w.split_active) for w in alive if w.cooldown_remaining("split") == 0
+        )
+        gen_cd = self.cooldown_remaining_for("gen")
+        split_cd = self.cooldown_remaining_for("split")
+
         active_tasks: list[dict[str, Any]] = []
         for req_id in list(self.pending.keys()):
             meta = self.pending_meta.get(req_id)
             if not meta:
                 continue
             pool = meta.get("pool")
-            if pool == "split":
-                split_active += 1
-            elif pool == "gen":
-                gen_active += 1
             if pool in ("gen", "split"):
                 active_tasks.append(
                     {
@@ -571,43 +851,88 @@ class FlowBridge:
                         "pool": pool,
                         "cmdType": meta.get("cmdType", ""),
                         "sessionId": meta.get("sessionId") or "unknown",
+                        "workerLabel": meta.get("workerLabel") or "账号1",
                         "ageSeconds": max(0, int(round(now - meta.get("startedAt", now)))),
                     }
                 )
-        gen_cd = self.cooldown_remaining_for("gen")
-        split_cd = self.cooldown_remaining_for("split")
+
+        workers_list = [
+            {
+                "workerId": w.worker_id,
+                "slotNum": w.slot_num,
+                "label": w.label,
+                "version": w.ext_info.get("version"),
+                "tabCount": len(w.ext_info.get("flowTabs") or []),
+                "genActive": w.gen_active,
+                "genCap": MAX_CONCURRENCY,
+                "genCooldownSeconds": w.cooldown_remaining("gen"),
+                "genCooldownReason": w.cooldown_reason("gen"),
+                "splitActive": w.split_active,
+                "splitCap": SPLIT_MAX_CONCURRENCY,
+                "splitCooldownSeconds": w.cooldown_remaining("split"),
+                "splitCooldownReason": w.cooldown_reason("split"),
+                "imageExtractToolUrl": w.ext_info.get("imageExtractToolUrl")
+                or _resolve_default_extract_tool_url(w.slot_num),
+                "hasCustomExtract": bool(
+                    w.ext_info.get("hasCustomExtract") or _resolve_default_extract_tool_url(w.slot_num)
+                ),
+                "lastSeenSecondsAgo": round(now - w.last_seen, 1),
+                "connectedAt": w.connected_at,
+            }
+            for w in alive
+        ]
+
+        # 汇总兼容 extensionInfo（合并全部在线浏览器的 flowTabs，版本取主账号）
+        primary = alive[0] if alive else None
+        merged_tabs: list[dict[str, Any]] = []
+        for w in alive:
+            for t in (w.ext_info.get("flowTabs") or []):
+                merged_tabs.append({**t, "workerLabel": w.label, "slotNum": w.slot_num})
+        ext_info_compat = (
+            {
+                "version": primary.ext_info.get("version"),
+                "workerCount": len(alive),
+                "flowTabs": merged_tabs,
+                "managedSessions": primary.ext_info.get("managedSessions", []),
+                "connectedAt": primary.connected_at,
+            }
+            if primary
+            else None
+        )
+        last_seen_ago = min((round(now - w.last_seen, 1) for w in alive), default=None)
+
         return {
             "ok": True,
             "serverVersion": SERVER_VERSION,
             "mode": self.mode,
             "bridgeUrl": f"ws://{self.host}:{self.port}/ws",
-            "maxConcurrency": MAX_CONCURRENCY,
-            "splitMaxConcurrency": SPLIT_MAX_CONCURRENCY,
+            "maxConcurrency": gen_cap,
+            "splitMaxConcurrency": split_cap,
+            "workerCount": len(alive),
             "activeRequests": gen_active + split_active,
             "extensionConnected": connected,
-            "lastSeenSecondsAgo": round(time.time() - self.last_seen, 1)
-            if self.last_seen
-            else None,
+            "lastSeenSecondsAgo": last_seen_ago,
             "cooldownSeconds": gen_cd,
             "lastRateLimitReason": self.cooldown_reason_for("gen"),
             "pools": {
                 "gen": {
                     "active": gen_active,
-                    "cap": MAX_CONCURRENCY,
-                    "available": max(0, MAX_CONCURRENCY - gen_active) if (connected and gen_cd == 0) else 0,
+                    "cap": gen_cap,
+                    "available": gen_avail,
                     "cooldownSeconds": gen_cd,
                     "reason": self.cooldown_reason_for("gen"),
                 },
                 "split": {
                     "active": split_active,
-                    "cap": SPLIT_MAX_CONCURRENCY,
-                    "available": max(0, SPLIT_MAX_CONCURRENCY - split_active) if (connected and split_cd == 0) else 0,
+                    "cap": split_cap,
+                    "available": split_avail,
                     "cooldownSeconds": split_cd,
                     "reason": self.cooldown_reason_for("split"),
                 },
             },
+            "workers": workers_list,
             "activeTasks": active_tasks,
-            "extensionInfo": self.ext_info if connected else None,
+            "extensionInfo": ext_info_compat,
         }
 
     async def _handle_clear_cooldown(self, request: web.Request) -> web.Response:
@@ -616,7 +941,9 @@ class FlowBridge:
         except Exception:
             body = {}
         pool = str(body.get("pool") or "all").strip().lower()
-        return web.json_response(self.clear_cooldown(pool))
+        account = body.get("account")
+        acc_int = int(account) if account is not None and str(account).isdigit() else None
+        return web.json_response(self.clear_cooldown(pool, account=acc_int))
 
     async def _handle_health(self, _request: web.Request) -> web.Response:
         return web.json_response(self._local_status())
@@ -659,51 +986,71 @@ class FlowBridge:
             return web.json_response(res)
         return web.json_response({"ok": False, "error": f"unsupported action: {action}"}, status=400)
 
-    async def _dispatch_ws(self, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+    async def _dispatch_to_worker(
+        self, worker: WorkerConn, payload: dict[str, Any], timeout: float, pool: str
+    ) -> dict[str, Any]:
+        if not worker.alive:
+            raise RuntimeError(f"Flow Chrome 扩展 [{worker.label}] 未连接")
+        req_id = str(uuid.uuid4())
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        cmd_type = str(payload.get("type") or "")
+        self.pending[req_id] = fut
+        self.pending_meta[req_id] = {
+            "pool": pool,
+            "cmdType": cmd_type,
+            "sessionId": str(payload.get("sessionId") or ""),
+            "workerId": worker.worker_id,
+            "workerLabel": worker.label,
+            "startedAt": time.time(),
+        }
+        # 针对 split_layers 按账号安全解析默认自定义工具 URL，绝不把账号 1 的私有工具链接串发给账号 2！
+        eff_payload = dict(payload)
+        if cmd_type == "split_layers" and not eff_payload.get("explicitToolUrl"):
+            per_acc_url = _resolve_default_extract_tool_url(worker.slot_num)
+            eff_payload["toolUrl"] = per_acc_url
+
+        message = {**eff_payload, "requestId": req_id}
+        if pool == "split":
+            worker.split_active += 1
+        elif pool == "gen":
+            worker.gen_active += 1
+        try:
+            await worker.ws.send_json(message)
+            res = await asyncio.wait_for(fut, timeout=timeout)
+            if isinstance(res, dict):
+                res.setdefault("workerLabel", worker.label)
+                res.setdefault("account", worker.slot_num)
+            return res
+        except asyncio.TimeoutError:
+            self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
+            raise RuntimeError(
+                f"等待 Flow Chrome 扩展 [{worker.label}] 执行超时（>{int(timeout)}s），请查看对应 Flow 标签页状态。"
+            )
+        except Exception:
+            self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
+            raise
+        finally:
+            if pool == "split":
+                worker.split_active = max(0, worker.split_active - 1)
+            elif pool == "gen":
+                worker.gen_active = max(0, worker.gen_active - 1)
+
+    async def _send_command_as_leader(
+        self, payload: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        cmd_type = payload.get("type")
+        req_account = payload.get("account")
+        acc_int = int(req_account) if req_account is not None and str(req_account).isdigit() else None
+
         if not self.extension_connected:
             raise RuntimeError(
                 f"Flow Chrome 扩展未连接本地 Bridge (ws://{self.host}:{self.port}/ws)。请确认：\n"
                 "1. 已在 chrome://extensions/ 加载 google_flow/chrome_extension 扩展；\n"
                 "2. Chrome 浏览器已打开且点击扩展图标显示「已连接」。"
             )
-        req_id = str(uuid.uuid4())
-        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        cmd_type = str(payload.get("type") or "")
-        pool = (
-            "split"
-            if cmd_type == "split_layers"
-            else (
-                "gen"
-                if cmd_type in ("generate_image", "grid_architect", "sticker_maker", "parallax_poster", "mask_magic")
-                else "other"
-            )
-        )
-        self.pending[req_id] = fut
-        self.pending_meta[req_id] = {
-            "pool": pool,
-            "cmdType": cmd_type,
-            "sessionId": str(payload.get("sessionId") or ""),
-            "startedAt": time.time(),
-        }
-        message = {**payload, "requestId": req_id}
-        try:
-            await self.ws.send_json(message)  # type: ignore[union-attr]
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
-            self.pending.pop(req_id, None)
-            self.pending_meta.pop(req_id, None)
-            raise RuntimeError(
-                f"等待 Flow Chrome 扩展执行超时（>{int(timeout)}s），请查看对应 Flow 标签页状态。"
-            )
-        except Exception:
-            self.pending.pop(req_id, None)
-            self.pending_meta.pop(req_id, None)
-            raise
 
-    async def _send_command_as_leader(
-        self, payload: dict[str, Any], timeout: float
-    ) -> dict[str, Any]:
-        cmd_type = payload.get("type")
         if cmd_type not in (
             "generate_image",
             "split_layers",
@@ -712,40 +1059,100 @@ class FlowBridge:
             "parallax_poster",
             "mask_magic",
         ):
-            return await self._dispatch_ws(payload, timeout=timeout)
+            # 诊断/探测类命令：若传了 tabId 则精准路由到拥有该 tabId 的浏览器，否则走指定账号或主账号
+            target_worker: WorkerConn | None = None
+            tab_id = payload.get("tabId")
+            if isinstance(tab_id, int):
+                for w in self._alive_workers():
+                    if any(t.get("id") == tab_id for t in (w.ext_info.get("flowTabs") or [])):
+                        target_worker = w
+                        break
+            if target_worker is None and acc_int is not None:
+                for w in self._alive_workers():
+                    if w.slot_num == acc_int:
+                        target_worker = w
+                        break
+            if target_worker is None:
+                target_worker = self._primary_worker()
+            assert target_worker is not None
+            return await self._dispatch_to_worker(target_worker, payload, timeout=timeout, pool="other")
 
         pool = self._pool_for_cmd(cmd_type)
         pool_label = "Flow 图层拆分" if pool == "split" else "Google Flow 生图"
-        pool_cd = self.cooldown_remaining_for(pool)
-        pool_reason = self.cooldown_reason_for(pool)
+        ignore_cd = bool(payload.get("ignoreCooldown"))
+        session_id = payload.get("sessionId")
+        session_lock = self._get_session_lock(session_id)
 
-        # 仅检查本池独立冷却期（生图日限额绝不阻塞图层拆分，反之亦然！）
-        if pool_cd > 0 and not payload.get("ignoreCooldown"):
-            return {
-                "ok": False,
-                "rateLimited": True,
-                "cooldownSeconds": pool_cd,
-                "error": (
-                    f"{pool_label} 当前处于独立限流熔断冷却中（剩余 {pool_cd}s，"
-                    f"原因：{pool_reason or '近期触发限流'}），"
-                    "已秒级跳过防卡死，请等待冷却结束后重试（或传 ignore_cooldown=True 强制尝试）。"
-                ),
-            }
+        async def _execute_with_failover() -> dict[str, Any]:
+            tried_wids: set[str] = set()
+            last_res: dict[str, Any] | None = None
+            max_failovers = max(1, len(self._alive_workers())) if acc_int is None else 1
+            wants_custom_prompt = bool(cmd_type == "split_layers" and str(payload.get("splitPrompt") or "").strip())
 
-        sem = self._split_sem if pool == "split" else self._gen_sem
-        session_lock = self._get_session_lock(payload.get("sessionId"))
+            for attempt in range(max_failovers):
+                worker = self._pick_worker(
+                    pool=pool,
+                    session_id=session_id,
+                    account=acc_int,
+                    exclude_worker_ids=tried_wids,
+                    ignore_cooldown=ignore_cd,
+                    prefer_custom_extract=wants_custom_prompt,
+                )
+                if worker is None:
+                    if last_res is not None:
+                        return last_res
+                    pool_cd = self.cooldown_remaining_for(pool)
+                    pool_reason = self.cooldown_reason_for(pool)
+                    hint = (
+                        "请稍候重试或使用 ignore_cooldown=True 强制尝试。"
+                        if pool == "split"
+                        else "已秒级跳过防卡死；请优先改用 gemini_web / builtin 或保底通道。"
+                    )
+                    return {
+                        "ok": False,
+                        "rateLimited": True,
+                        "cooldownSeconds": pool_cd,
+                        "error": (
+                            f"{pool_label} 所有在线账号均处于独立限流熔断冷却中（最快恢复剩余 {pool_cd}s，"
+                            f"原因：{pool_reason or '近期触发限流'}），{hint}"
+                        ),
+                    }
+
+                tried_wids.add(worker.worker_id)
+                if pool == "gen" and session_id:
+                    self._session_worker[session_id] = worker.worker_id
+
+                sem = worker.split_sem if pool == "split" else worker.gen_sem
+                async with sem:
+                    res = await self._dispatch_to_worker(worker, payload, timeout=timeout, pool=pool)
+                last_res = res
+
+                if isinstance(res, dict) and res.get("rateLimited"):
+                    cd = int(res.get("cooldownSeconds") or DEFAULT_RATE_LIMIT_COOLDOWN)
+                    worker.record_rate_limit(cd, str(res.get("error") or f"{pool_label} rate limited"), pool=pool)
+                    # 若还有其他未冷却在线账号，无缝自动故障转移到下一账号重试！
+                    next_candidate = self._pick_worker(
+                        pool=pool,
+                        session_id=None,
+                        account=acc_int,
+                        exclude_worker_ids=tried_wids,
+                        ignore_cooldown=False,
+                    )
+                    if next_candidate is not None:
+                        logger.info(
+                            "[%s] %s 触发限流/风控，自动无缝故障转移至 [%s] 重试！",
+                            pool_label,
+                            worker.label,
+                            next_candidate.label,
+                        )
+                        continue
+                return res
+            return last_res or {"ok": False, "error": f"{pool_label} 无可用浏览器账号"}
+
         if session_lock is not None:
             async with session_lock:
-                async with sem:
-                    res = await self._dispatch_ws(payload, timeout=timeout)
-        else:
-            async with sem:
-                res = await self._dispatch_ws(payload, timeout=timeout)
-
-        if isinstance(res, dict) and res.get("rateLimited"):
-            cd = int(res.get("cooldownSeconds") or DEFAULT_RATE_LIMIT_COOLDOWN)
-            self.record_rate_limit(cd, str(res.get("error") or f"{pool_label} rate limited"), pool=pool)
-        return res
+                return await _execute_with_failover()
+        return await _execute_with_failover()
 
     async def get_status(self) -> dict[str, Any]:
         if self.mode == "leader":
@@ -804,7 +1211,7 @@ async def flow_status(include_all_sessions: bool = False) -> str:
     检查 Google Flow MCP 本地 Bridge、Chrome 扩展连接状态、Flow 标签页与限流冷却状态。
 
     Args:
-        include_all_sessions: 默认 False，仅返回当前打开着标签页的活跃会话及总数统计（避免大量历史会话撑爆上下文）；传 True 返回全部历史会话映射。
+        include_all_sessions: 默认 False，仅返回当前打开着标签页的活跃会话及总数统计（避免上千行历史会话撑爆对话上下文）；传 True 返回全部历史会话映射。
     """
     status = await bridge.get_status()
     if not include_all_sessions and isinstance(status, dict):
@@ -835,15 +1242,22 @@ async def _run_and_save(
     output_path: str,
     effective_session_id: str,
     timeout_seconds: int,
+    lease_id: str | None,
 ) -> str:
     rate_limited = False
     cooldown_sec = 0
-    if True:
+    try:
         result = await bridge.send_command(payload, timeout=float(timeout_seconds) + 25.0)
         if not result.get("ok"):
             err = result.get("error") or "未知错误"
             rate_limited = bool(result.get("rateLimited"))
-            cooldown_sec = int(result.get("cooldownSeconds") or (DEFAULT_RATE_LIMIT_COOLDOWN if rate_limited else 0))
+            is_daily_quota = any(
+                kw in err.lower() for kw in ("daily limit", "daily quota", "0 images left", "每日上限", "每日限额")
+            )
+            default_cd = DAILY_QUOTA_COOLDOWN if is_daily_quota else DEFAULT_RATE_LIMIT_COOLDOWN
+            cooldown_sec = int(result.get("cooldownSeconds") or (default_cd if rate_limited else 0))
+            if is_daily_quota and rate_limited:
+                cooldown_sec = max(cooldown_sec, DAILY_QUOTA_COOLDOWN)
             detail: dict[str, Any] = {"ok": False, "error": err}
             if rate_limited:
                 detail["rateLimited"] = True
@@ -949,6 +1363,11 @@ async def _run_and_save(
             "elapsedSeconds": result.get("elapsedSeconds"),
         }
         return json.dumps(summary, ensure_ascii=False, indent=2)
+    finally:
+        await _notify_slot_broker_release(
+            lease_id=lease_id,
+            cooldown_seconds=cooldown_sec if rate_limited else 0,
+        )
 
 
 async def _flow_job_runner(
@@ -957,10 +1376,11 @@ async def _flow_job_runner(
     output_path: str,
     sid: str,
     tsec: int,
+    lease_id: str | None,
 ) -> None:
     job = FLOW_JOBS[job_id]
     try:
-        job["result"] = await _run_and_save(payload, output_path, sid, tsec)
+        job["result"] = await _run_and_save(payload, output_path, sid, tsec, lease_id)
     except Exception as exc:
         job["result"] = json.dumps(
             {"ok": False, "error": f"Flow 后台生图任务异常: {exc}"},
@@ -982,23 +1402,25 @@ async def flow_generate_image(
     session_id: str | None = None,
     new_project: bool = False,
     timeout_seconds: int = 120,
+    lease_id: str | None = None,
     ignore_cooldown: bool = False,
     fallback_model: str | None = None,
 ) -> str:
     """
-    通过已登录的 Chrome 扩展全自动操作 Google Flow (https://flow.google.com) 生成图片并无损保存至本地。
-    内置网络级限流监测：一旦遇 429/403/限流提示几秒内立刻中止并进入本地冷却熔断，绝不卡死对话！
+    通过已登录的 Chrome 扩展全自动操作 Google Labs Flow (https://labs.google/fx/tools/flow) 生成图片并无损保存至本地。
+    内置网络级限流监测：一旦遇 429/403/限流提示几秒内立刻中止并自动上报全局冷却，绝不卡死对话！
 
     Args:
-        prompt: 生图提示词（建议英文，透明底素材可写明 transparent background / isolated PNG with true alpha）。
-        output_path: 图片保存绝对路径（如 /out/hero.png；生成多张时自动加 _1, _2）。
-        reference_images: 可选，参考图绝对路径列表（用于垫图生成/风格统一）。
+        prompt: 生图提示词（建议英文，透明底游戏素材务必写明 transparent background / isolated PNG with true alpha）。
+        output_path: 图片保存绝对路径（如 D:/assets/hero.png；生成多张时自动加 _1, _2）。
+        reference_images: 可选，参考图绝对路径列表（用于垫图生成/风格统一/拆件）。
         aspect_ratio: 可选，画幅比例提示（如 "1:1"、"16:9"、"9:16"、"4:3"）。
-        session_id: 建议传入当前会话 ID，实现 1 对 1 专属 Flow 项目标签页复用。
+        session_id: 强烈建议传入当前对话 ID，实现 1 对 1 专属 Flow 项目标签页复用。
         new_project: 是否强制在 Flow 中新建一个空白项目（默认 false 复用已绑定项目页）。
         timeout_seconds: 最大等待生成秒数（默认 160）。
+        lease_id: 可选，从全局槽位调度器申请到的 flow 租约 ID，完成后自动归还（遇限流自动上报 300s 冷却）。
         ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
-        fallback_model: 可选，当 Nano Banana 3 每日限额耗尽时自动点击页面切换的备选模型名（如 "Nano Banana Pro"、"Nano Banana 2.1"、"Nano Banana 2 Lite"）。仅推荐用于不需要原生透明底的背景图、海报、UI 效果图；需要原生透明底（RGBA）的素材请保持默认 None。
+        fallback_model: 可选，当 Nano Banana 3 每日限额耗尽时自动点击页面切换的备选模型名（如 "Nano Banana Pro"、"Nano Banana 2.1"、"Nano Banana 2 Lite"）。仅推荐用于不需要原生透明底的背景图、海报、UI 效果图；需要原生透明底（RGBA）的角色/道具/拆件请保持默认 None 直接熔断切走。
     """
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -1047,6 +1469,7 @@ async def flow_generate_image(
             output_path,
             effective_session_id,
             payload["timeoutSeconds"],
+            lease_id.strip() if lease_id and lease_id.strip() else None,
         )
     )
     FLOW_JOBS[job_id]["task"] = task
@@ -1216,6 +1639,8 @@ async def _run_split_layers_and_save(
         "canvasSize": manifest["canvasSize"],
         "layers": saved_layers,
         "sessionId": effective_session_id,
+        "account": result.get("account"),
+        "workerLabel": result.get("workerLabel"),
         "tabId": result.get("tabId"),
         "toolUrl": result.get("toolUrl"),
         "elapsedSeconds": result.get("elapsedSeconds"),
@@ -1251,6 +1676,7 @@ async def flow_split_layers(
     output_dir: str,
     split_prompt: str | None = None,
     tool_url: str | None = None,
+    account: int | None = None,
     session_id: str | None = None,
     timeout_seconds: int = 180,
     ignore_cooldown: bool = False,
@@ -1258,14 +1684,15 @@ async def flow_split_layers(
     """
     通过 Google Flow 内置 Nano Banana 3 分图层工具（Image Extract）全自动将一张平面图片（UI 效果图 / 角色立绘 / 场景图）
     拆分为多个独立透明背景（RGBA）PNG 图层（并自动补全被前景遮挡的区域），同时输出带精确坐标的 layers_manifest.json。
+    支持多 Chrome 账号池（双账号最高 10 路并行 + 单号触限/风控自动无缝切另一账号重试）。
 
     Args:
         image_path: 待拆分图片的本地绝对路径（PNG/JPG/WEBP）。
         output_dir: 拆分后各透明图层 PNG 与 layers_manifest.json 的保存目录（绝对路径，自动创建）。
-        split_prompt: 可选，自定义拆分指令（配合在 Flow 工具构建台改造后的增强版 Image Extract 使用，
-            可精确指定拆成哪几层与遮挡补全要求，1 次拆到位大幅省额度；留空则按默认自动拆分）。
-        tool_url: 可选，指定自定义 Flow Image Extract 工具页 URL（默认读取环境变量 GOOGLE_FLOW_EXTRACT_TOOL_URL 或本地 custom_extract_tool_url.txt）。
-        session_id: 可选，会话 ID（留空时自动分配独立并发槽位，支持最多 5 路真并行同时拆图互不干扰）。
+        split_prompt: 可选，自定义拆分指令（适用于在 Flow 工具构建台开启了「指定拆分方式」的增强版 Image Extract；留空则按默认自动拆分）。
+        tool_url: 可选，显式指定某个 Flow Image Extract 工具页 URL（留空时由各账号自动读取各自绑定的增强版或默认工具页，互不串号）。
+        account: 可选，指定执行的浏览器账号编号（如 1 或 2；留空则自动多账号负载均衡并在触限时自动故障转移）。
+        session_id: 可选，会话 ID（留空时自动分配独立并发槽位）。
         timeout_seconds: 最大等待拆分秒数（默认 180）。
         ignore_cooldown: 是否强制忽略本地限流冷却期（默认 false）。
     """
@@ -1281,13 +1708,15 @@ async def flow_split_layers(
         session_id.strip() if session_id and session_id.strip() else f"flow_split_{uuid.uuid4().hex[:8]}"
     )
     tsec = max(45, min(int(timeout_seconds), 480))
-    effective_tool_url = (tool_url or "").strip() or _resolve_default_extract_tool_url()
+    explicit_tool_url = (tool_url or "").strip() or None
 
     payload: dict[str, Any] = {
         "type": "split_layers",
         "imagePath": str(src_path),
         "splitPrompt": (split_prompt or "").strip(),
-        "toolUrl": effective_tool_url,
+        "toolUrl": explicit_tool_url,
+        "explicitToolUrl": bool(explicit_tool_url),
+        "account": account,
         "sessionId": effective_session_id,
         "timeoutSeconds": tsec,
         "ignoreCooldown": bool(ignore_cooldown),
@@ -1747,5 +2176,23 @@ async def flow_mask_magic(
     return await _dispatch_bg_job("flow_mask", "flow_mask_magic", str(dst_path), tsec, _exec)
 
 
+async def _run_bridge_only() -> None:
+    """独立常驻 Bridge 模式（仅运行 :18924 Leader WebSocket/HTTP 池，不依赖单个 IDE stdio 生命周期）。"""
+    await bridge.start()
+    if bridge.mode != "leader":
+        logger.warning("--bridge-only 启动退出：端口 %d 已被其他 Leader 占用", bridge.port)
+        return
+    try:
+        while True:
+            await asyncio.sleep(3600)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await bridge.stop()
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    if "--bridge-only" in sys.argv:
+        asyncio.run(_run_bridge_only())
+    else:
+        mcp.run(transport="stdio")

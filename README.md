@@ -5,9 +5,9 @@
 [![MCP](https://img.shields.io/badge/Protocol-MCP-purple.svg)](https://modelcontextprotocol.io/)
 [![Chrome MV3](https://img.shields.io/badge/Chrome-MV3%20Extension-orange.svg)](chrome_extension/manifest.json)
 
-> Full MCP automation for **Google Flow (`https://flow.google.com`)** & **Nano Banana 3 exclusive Flow Tools** via local MCP Server + Chrome MV3 Extension + CDP trusted clicks (`isTrusted=true`). Zero manual clicking, instant rate-limit circuit breaker, 5-way true concurrency, automatic tab garbage collection, and 6 production tools tailored for game art, UI slicing, and 2D/2.5D asset pipelines.
+> Full MCP automation for **Google Flow (`https://flow.google.com`)** & **Nano Banana 3 exclusive Flow Tools** via local MCP Server + Chrome MV3 Extension + CDP trusted clicks (`isTrusted=true`). Zero manual clicking, instant rate-limit circuit breaker, **multi-account Chrome worker pool with automatic failover**, custom `split_prompt` layer extraction, automatic tab garbage collection, and 6 production tools tailored for game art, UI slicing, and 2D/2.5D asset pipelines.
 
-通过「**本地 MCP Server + Chrome MV3 扩展 + CDP 内核级真实点击 (`isTrusted=true`)**」全自动驱动本机已登录的 **Google Flow**，彻底解决人工手点提交、限流卡死与页签堆积三大痛点，并全面打通 **Nano Banana 3 独占的 5 大创作工具小程序**！
+通过「**本地 MCP Server + Chrome MV3 扩展 + CDP 内核级真实点击 (`isTrusted=true`)**」全自动驱动本机已登录的 **Google Flow**，彻底解决人工手点提交、限流卡死与页签堆积三大痛点，支持**多 Chrome 浏览器 / 多 Google 账号热备保底池（主号满槽或触限自动无缝切备用号）**，并全面打通 **Nano Banana 3 独占的 5 大创作工具小程序**！
 
 ---
 
@@ -108,7 +108,8 @@ pip install -r requirements.txt
 | `output_dir` | `string` | ✅ | - | 输出目录绝对路径（自动创建，输出 `00_background.png`、`01_layer_1.png` ... 与 `layers_manifest.json`） |
 | `split_prompt` | `string` | ❌ | `None` | **进阶：自定义拆分指令**（需配合下方 1 分钟 Flow 工具构建台改造，可明确指定拆成哪几层、是否擦净空底框等，1 次到位大幅省额度；留空则按默认自动拆分） |
 | `tool_url` | `string` | ❌ | 自动读取 | 可选，指定自定义增强版 `Image Extract` 的工具页 URL（默认读取 `GOOGLE_FLOW_EXTRACT_TOOL_URL` 或本地 `custom_extract_tool_url.txt`） |
-| `session_id` | `string` | ❌ | 自动分配 | **留空即可开启最高 5 路真并行拆图**（每路独占独立工具页不撞车） |
+| `account` | `integer` | ❌ | `None`（自动主备） | 可选，显式指定走哪个在线 Chrome 账号（如 `1` / `2`）；留空默认**主号优先、备用号自动热备保底** |
+| `session_id` | `string` | ❌ | 自动分配 | **留空即可开启单号最高 5 路（多号自动叠加 `5×N` 路）真并行拆图**（每路独占独立工具页不撞车） |
 | `timeout_seconds` | `integer` | ❌ | `180` | 最大等待秒数 |
 
 **输出 `layers_manifest.json` 示例**（可直接给 Godot / Unity / Photoshop 脚本按像素坐标 1:1 还原拼装）：
@@ -141,8 +142,21 @@ pip install -r requirements.txt
    ```
 3. **保存并复制专属工具链接**：改造完成后点击页面右上角 **「完成 / Done」**，复制浏览器地址栏里形如 `https://flow.google.com/project/<project_id>/tool/<tool_id>` 的链接（去掉 `?mode=...` 参数）；
 4. **绑定到本 MCP（二选一，均自动生效）**：
-   - **方式 A（环境变量）**：在 `mcp_config.json` 的 `env` 中配置 `"GOOGLE_FLOW_EXTRACT_TOOL_URL": "https://flow.google.com/project/.../tool/..."`；
-   - **方式 B（本地文件）**：在 `server.py` 同目录新建 `custom_extract_tool_url.txt`（已加入 `.gitignore` 不会泄露），里面只写这一行 URL 即可！
+   - **方式 A（环境变量）**：在 `mcp_config.json` 的 `env` 中配置 `"GOOGLE_FLOW_EXTRACT_TOOL_URL": "https://flow.google.com/project/.../tool/..."`（多账号时可追加 `GOOGLE_FLOW_EXTRACT_TOOL_URL_2`）；
+   - **方式 B（本地文件，支持单账号或多账号 JSON 隔离映射）**：在 `server.py` 同目录新建 `custom_extract_tool_url.txt`（已加入 `.gitignore` 不会泄露），单账号直接写一行 URL，多账号写成 JSON 即可严格防串号 403：
+     ```json
+     {
+       "1": "https://flow.google.com/project/<account1_project>/tool/<account1_tool>",
+       "2": "https://flow.google.com/project/<account2_project>/tool/<account2_tool>"
+     }
+     ```
+
+#### 多账号热备保底模式（双浏览器共享 `:18924` 不互踢）
+
+当单账号拆图每日配额紧张时，可以开启第 2 个独立 Chrome Profile（如 `chrome.exe --user-data-dir="D:\ChromeProfiles\account_2"`）登录备用 Google 账号并加载**同一个 `chrome_extension` 目录**：
+- 两个浏览器共用 `ws://127.0.0.1:18924/ws`，各自自动持久化独立 `workerId`，自动固定分配为 **`账号1`（角标 `#1`）** 和 **`账号2`（角标 `#2`）**；
+- **主备保底路由**：默认优先使用 `账号1`，当 `账号1` 满槽、触限冷却或离线时，无缝自动切换到 `账号2` 保底接管（每个账号拥有独立 5 路拆图并发与独立冷却熔断器）；
+- 支持 `python server.py --bridge-only` 独立常驻运行 `:18924` Leader，避免单个 IDE 窗口重启导致多账号断连。
 
 > 扩展 `v1.1.17+` 会在每次拆图前自动同步填入本次 `split_prompt`（未传则自动清空输入框防串指令），并永久保护 `?mode=EDIT` 编辑页不被自动回收；不改造也完全兼容官方原版 `Image Extract`！
 
