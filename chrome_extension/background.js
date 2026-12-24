@@ -3,7 +3,7 @@
 importScripts("flow_tools.js");
 
 const DEFAULT_PORT = 18924;
-const EXT_VERSION = "1.1.21";
+const EXT_VERSION = "1.1.22";
 const KEEPALIVE_ALARM = "google_flow_bridge_keepalive";
 const FLOW_HOME_URL = "https://flow.google.com/";
 const MAX_OPEN_MANAGED_TABS = 12;
@@ -3019,16 +3019,47 @@ async function handleSplitLayers(msg) {
       if (!initChk || !initChk.found) {
         throw new Error("Image Extract 沙箱 iframe 未就绪");
       }
-      const hasStaleResetBtn = await sendToContentWithInject(tab.id, {
-        type: "step_find_element_rect",
-        selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
-      }).catch(() => null);
-      if (
+      const needReset =
         (initChk.data && initChk.data.planeCount > 0) ||
-        (initChk.data && initChk.data.isWorking) ||
-        (hasStaleResetBtn && hasStaleResetBtn.found)
-      ) {
-        emitProgress(reqId, `Flow Image Extract (#${tab.id}) 检测到旧图层/媒体，自动重置清空（最小化时屏幕外静默执行）...`);
+        (initChk.data && initChk.data.isWorking);
+
+      const patchOuterRaf = async () => {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: "MAIN",
+          func: () => {
+            if (window.__flowOuterRafPatched) return;
+            window.__flowOuterRafPatched = true;
+            const origRaf = window.requestAnimationFrame.bind(window);
+            const origCancel = window.cancelAnimationFrame.bind(window);
+            const timers = new Map();
+            window.requestAnimationFrame = (cb) => {
+              let done = false;
+              let rafId = 0;
+              const run = (ts) => {
+                if (done) return;
+                done = true;
+                const tid = timers.get(rafId);
+                if (tid !== undefined) { clearTimeout(tid); timers.delete(rafId); }
+                try { cb(ts); } catch (_) {}
+              };
+              rafId = origRaf(run);
+              const tid = setTimeout(() => run(performance.now()), 120);
+              timers.set(rafId, tid);
+              return rafId;
+            };
+            window.cancelAnimationFrame = (id) => {
+              const tid = timers.get(id);
+              if (tid !== undefined) { clearTimeout(tid); timers.delete(id); }
+              return origCancel(id);
+            };
+          },
+        }).catch(() => {});
+      };
+
+      const performToolReset = async () => {
+        await patchOuterRaf();
+        let diag = { resetFound: false, confirmFound: false, confirmText: "" };
         await withUnminimizedWindow(tab.id, async () => {
           await withBriefTabActivation(tab.id, async () => {
             const resetBtn = await sendToContentWithInject(tab.id, {
@@ -3036,38 +3067,74 @@ async function handleSplitLayers(msg) {
               selector: 'button[aria-label*="重置工具"], button[aria-label*="Reset tool"]',
             }).catch(() => null);
             if (resetBtn && resetBtn.found && resetBtn.rect) {
+              diag.resetFound = true;
               await cdpTrustedClick(tab.id, resetBtn.rect.cx, resetBtn.rect.cy);
-              await swSleep(900);
-              const confirmBtn = await sendToContentWithInject(tab.id, {
-                type: "step_find_element_rect",
-                textRegex: "^\\s*(重置|Reset)\\s*$",
-              }).catch(() => null);
+              // 等待弹窗渲染（最多等 3.5 秒），优先在对话框/弹层容器里精准定位确认按钮
+              let confirmBtn = null;
+              for (let w = 0; w < 7; w++) {
+                await swSleep(500);
+                confirmBtn = await sendToContentWithInject(tab.id, {
+                  type: "step_find_element_rect",
+                  selector: '[role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-container button, mat-dialog-container button, button',
+                  textRegex: "^\\s*(重置|重置工具|确认重置|清空|清除|确定|确认|Reset|Reset tool|Clear|Confirm)\\s*$",
+                }).catch(() => null);
+                if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
+                  // 确保不是误点到外层顶栏同一个 resetBtn 坐标
+                  const sameSpot =
+                    Math.abs(confirmBtn.rect.cx - resetBtn.rect.cx) < 12 &&
+                    Math.abs(confirmBtn.rect.cy - resetBtn.rect.cy) < 12;
+                  if (!sameSpot) break;
+                  confirmBtn = null;
+                }
+              }
               if (confirmBtn && confirmBtn.found && confirmBtn.rect) {
+                diag.confirmFound = true;
+                diag.confirmText = confirmBtn.matchedText || "";
                 await cdpTrustedClick(tab.id, confirmBtn.rect.cx, confirmBtn.rect.cy);
-                await swSleep(1500);
+                await swSleep(1800);
               }
             }
           });
-        });
+        }, 16);
+        return diag;
+      };
 
-        // 等待清空完成，若未清空则 reload 兜底
+      if (needReset) {
+        emitProgress(
+          reqId,
+          `Flow Image Extract (#${tab.id}) 检测到旧图层/媒体(planes=${initChk.data.planeCount})，自动重置清空...`
+        );
+        const rDiag = await performToolReset();
+        // 等待清空完成
         let cleared = false;
-        for (let i = 0; i < 8; i++) {
+        for (let i = 0; i < 10; i++) {
           const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
           if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) {
             cleared = true;
             break;
           }
-          await swSleep(700);
+          await swSleep(800);
         }
         if (!cleared) {
-          emitProgress(reqId, `重置按钮未生效，刷新 Image Extract 工具页 (#${tab.id})...`);
+          emitProgress(
+            reqId,
+            `首次重置未清空(reset=${rDiag.resetFound}, confirm=${rDiag.confirmFound}/${rDiag.confirmText})，尝试刷新后二次重置 (#${tab.id})...`
+          );
           await chrome.tabs.reload(tab.id);
           await waitForTabComplete(tab.id);
           for (let i = 0; i < 15; i++) {
             await swSleep(1000);
             const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
             if (c && c.found && c.data && c.data.hasFileInput) break;
+          }
+          const postReloadChk = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+          if (postReloadChk && postReloadChk.found && postReloadChk.data && postReloadChk.data.planeCount > 0) {
+            await performToolReset();
+            for (let i = 0; i < 8; i++) {
+              const c = await inspectImageExtractOopif(tab.id, IMAGE_EXTRACT_STATE_JS).catch(() => null);
+              if (c && c.found && c.data && c.data.planeCount === 0 && !c.data.isWorking) break;
+              await swSleep(800);
+            }
           }
         }
       }
